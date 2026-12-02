@@ -1,0 +1,154 @@
+name: Music Director ESP32 V4 (test build)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Insert Music Director effect
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          checks = {
+              'wled00/FX.cpp': '568ca5fe75bd1aa1f555017b4721d127a214b02ee11929ecae290db67461a772',
+              'wled00/FX.h': '9c527c1ab4bb876a6886ab4209b8299c248316103a94e77145690a555c2514a3',
+              'platformio.ini': '91e5b446176fdb276770a478cf83ad6b81e855d475b5f9de69a0df20cc6eb5f4',
+          }
+          for name, expected in checks.items():
+              if hashlib.sha256(Path(name).read_bytes()).hexdigest() != expected:
+                  raise SystemExit('Source changed: '+name+'; review before rebuilding')
+          fx = Path('wled00/FX.cpp')
+          text = fx.read_text()
+          anchor = 'void WS2812FX::setupEffectData() {'
+          register = '  addEffect(FX_MODE_MORSECODE, &mode_morsecode, _data_FX_MODE_MORSECODE);'
+          assert text.count(anchor)==1 and text.count(register)==1
+          source = r'''
+          // Music Director v0.2 - adaptive local audio effect, no cloud, no simulated audio.
+          struct MusicDirectorState {
+            uint32_t last, lastBeat, changed, quietSince, dropAt;
+            float fast, slow, bassAvg, fluxAvg, prevBass, pulse, tempo, phase, hue, level, activity;
+            uint8_t previous[16], scene, style, beats, pending, initialized;
+            uint16_t votes;
+          };
+          static float mdClamp(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+          static float mdTri(float x) { x -= floorf(x); return 1.0f - fabsf(2.0f*x - 1.0f); }
+          static void mdUpdate(MusicDirectorState &s, const uint8_t *f, float volume, uint32_t now, uint8_t sensitivity) {
+            float b=0, m=0, h=0, flux=0;
+            for (int i=0; i<16; ++i) {
+              float v=f[i]/255.0f;
+              if(i<4) b+=v/4; else if(i<11) m+=v/7; else h+=v/5;
+              if(f[i]>s.previous[i]) flux+=(f[i]-s.previous[i])/4080.0f;
+              s.previous[i]=f[i];
+            }
+            float gain=0.7f+0.9f*sensitivity/255.0f;
+            float e=mdClamp((0.50f*b+0.35f*m+0.15f*h)*gain,0,1);
+            if(!s.initialized) { s.initialized=1; s.last=now; s.changed=now; s.fast=e; s.slow=e; s.bassAvg=b; s.prevBass=b; s.tempo=500; }
+            float dt=mdClamp(float(uint32_t(now-s.last)),1,80); s.last=now;
+            s.fast+=(e-s.fast)*dt/(220+dt); s.slow+=(e-s.slow)*dt/(4500+dt);
+            bool audible=volume>=1.0f && (b+m+h)>0.018f;
+            if(!audible) {
+              if(!s.quietSince) s.quietSince=now ? now : 1;
+            } else s.quietSince=0;
+            bool beat=audible && b>0.055f && (b>s.bassAvg*1.30f+0.016f || flux>s.fluxAvg*2.2f+0.025f)
+                 && (b-s.prevBass>0.012f || flux>0.045f) && (!s.lastBeat || uint32_t(now-s.lastBeat)>250);
+            s.prevBass=b; s.bassAvg+=(b-s.bassAvg)*dt/(1100+dt); s.fluxAvg+=(flux-s.fluxAvg)*dt/(1400+dt);
+            s.pulse*=1-dt/(150+dt);
+            s.activity*=1-dt/(1900+dt);
+            if(beat) {
+              if(s.lastBeat) { uint32_t interval=now-s.lastBeat; if(interval>=280 && interval<=1100) s.tempo=0.75f*s.tempo+0.25f*interval; }
+              s.lastBeat=now; s.pulse=mdClamp(0.28f+b*0.7f,0,0.95f); s.activity=mdClamp(s.activity+0.24f,0,1); ++s.beats;
+              if(s.scene<3 && b>0.26f && s.fast>s.slow*1.4f+0.035f && (!s.dropAt || now-s.dropAt>4000)) s.dropAt=now;
+            }
+            bool quiet=s.quietSince && uint32_t(now-s.quietSince)>420;
+            float drive=s.fast+0.18f*s.activity;
+            uint8_t want=quiet?0:(drive>(s.scene==3?0.30f:0.38f)?3:(drive>(s.scene>=2?0.12f:0.17f)?2:1));
+            if(want!=s.pending){s.pending=want;s.votes=0;}
+            if(s.votes<1000) s.votes=uint16_t(mdClamp(s.votes+dt,0,1000));
+            if(want!=s.scene && (quiet || (s.votes>=700 && (s.scene==0 || now-s.changed>1400)))) {
+              s.scene=want;s.style=0;s.beats=0;s.changed=now;s.votes=0;
+            }
+            uint8_t limit=s.scene==3?8:16;
+            if(beat && s.scene && s.beats>=limit && now-s.changed>2200){s.style=(s.style+1)%(s.scene==3?3:2);s.beats=0;s.changed=now;}
+            if(quiet && now-s.quietSince>1500){s.activity=0;s.lastBeat=0;s.dropAt=0;}
+            float target=audible && s.scene ? mdClamp(0.10f+s.fast*1.4f+0.16f*s.activity,0,0.72f):0;
+            s.level+=(target-s.level)*dt/((target>s.level?110:270)+dt);
+            s.hue+=dt*(0.0015f+0.010f*s.activity)+ (beat ? 4.0f+6.0f*s.activity : 0);
+            while(s.hue>=256) s.hue-=256;
+          }
+          void mode_music_director(void) {
+            if(!SEGENV.allocateData(sizeof(MusicDirectorState))) {SEGMENT.fill(BLACK);return;}
+            auto &s=*reinterpret_cast<MusicDirectorState*>(SEGENV.data);
+            um_data_t *audio=nullptr;
+            if(!UsermodManager::getUMData(&audio,USERMOD_ID_AUDIOREACTIVE) || !audio || audio->u_size<3 || !audio->u_data || !audio->u_data[0] || !audio->u_data[2]) {SEGMENT.fill(BLACK);return;}
+            uint8_t f[16]; memcpy(f,audio->u_data[2],16);
+            uint32_t now=millis(); uint32_t old=s.last;
+            mdUpdate(s,f,*static_cast<float*>(audio->u_data[0]),now,SEGMENT.intensity);
+            float dt=old?mdClamp(float(uint32_t(now-old)),1,80):16;
+            s.phase+=dt*(0.00008f+0.00013f*s.scene+0.00030f*s.activity)*(0.6f+SEGMENT.speed/255.0f);
+            if(s.phase>=1) s.phase-=floorf(s.phase);
+            float age=s.lastBeat?mdClamp(float(uint32_t(now-s.lastBeat))/mdClamp(s.tempo,280,1100),0,2):2;
+            float drop=s.dropAt?mdClamp(1.0f-float(uint32_t(now-s.dropAt))/850.0f,0,1):0;
+            for(unsigned i=0;i<SEGLEN;i++) {
+              float x=float(i)/float(SEGLEN>1?SEGLEN-1:1), d=fabsf(2*x-1), w=0, hue=s.hue;
+              if(s.scene<=1) { w=s.style?0.25f+0.75f*mdTri(x*1.5f-s.phase):0.32f+0.68f*mdTri(x-s.phase); hue+=x*38; }
+              else if(s.scene==2) {
+                if(!s.style) w=0.12f+0.58f*mdTri(x*2-s.phase)+0.30f*mdClamp(1-fabsf(d-age*0.9f)*5,0,1)*s.pulse;
+                else w=0.12f+0.65f*(f[unsigned(x*15)]/255.0f)+0.23f*mdTri(x*3+s.phase);
+                hue+=x*120;
+              } else {
+                if(s.style==0) w=0.12f+0.35f*mdTri(d*3-s.phase)+0.65f*s.pulse*mdClamp(1-fabsf(d-age*1.4f)*4,0,1);
+                else if(s.style==1) w=0.12f+0.62f*mdTri(x*5-s.phase)+0.24f*s.pulse*mdTri(x*5+s.phase);
+                else w=0.12f+0.68f*(f[unsigned(d*15)]/255.0f)+0.22f*s.pulse*mdTri(d*4-s.phase);
+                hue+=x*190+s.style*48;
+              }
+              w+=drop*0.30f*mdClamp(1-fabsf(d-age*1.5f)*3,0,1);
+              uint8_t brightness=uint8_t(255*mdClamp(s.level*w,0,0.72f));
+              SEGMENT.setPixelColor(i,color_blend(BLACK,SEGMENT.color_wheel(uint8_t(unsigned(hue)%256)),brightness));
+            }
+          }
+          static const char _data_FX_MODE_MUSIC_DIRECTOR[] PROGMEM = "AI Music Director@Motion,Sensitivity;!,!;!;1f;sx=128,ix=128,pal=0";
+          '''
+          fx.write_text(text.replace(anchor,source+'\n'+anchor).replace(register,register+'\n  addEffect(222, &mode_music_director, _data_FX_MODE_MUSIC_DIRECTOR);'))
+          h = Path('wled00/FX.h')
+          text = h.read_text()
+          anchor = '#define MODE_COUNT                     222'
+          assert text.count(anchor)==1
+          h.write_text(text.replace(anchor,'#define MODE_COUNT                     223'))
+          print('Music Director inserted as effect 222')
+          PYCODE
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Build ESP32 IDF4 (4MB)
+        run: pio run -e esp32dev_V4
+      - name: Stage application-only OTA candidate
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import shutil, hashlib
+          p = Path('.pio/build/esp32dev_V4/firmware.bin')
+          if not p.is_file():
+              raise SystemExit('Expected app binary not found')
+          b = p.read_bytes()
+          assert b and b[0] == 0xe9, 'Not ESP application image'
+          assert len(b) <= 0x180000, 'Image exceeds source OTA partition'
+          out = Path('music_output'); out.mkdir(exist_ok=True)
+          dest = out / 'WLED_Music_Director_ESP32_V4_TEST.bin'
+          shutil.copyfile(p, dest)
+          (out/'SHA256.txt').write_text(hashlib.sha256(b).hexdigest()+'  '+dest.name+'\n')
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WLED-Music-Director-ESP32-V4-TEST
+          path: music_output/
+          if-no-files-found: error
