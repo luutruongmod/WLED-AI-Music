@@ -1,0 +1,89 @@
+name: Playlist DJ AUTO - Full original playlist
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Integrate exact Playlist 25 and driver compatibility
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          checks = {'wled00/FX.cpp': '568ca5fe75bd1aa1f555017b4721d127a214b02ee11929ecae290db67461a772', 'wled00/FX.h': '9c527c1ab4bb876a6886ab4209b8299c248316103a94e77145690a555c2514a3', 'wled00/FX_fcn.cpp': '1074fa19d5d9bf8954eca90b65b82a2e211f4dc7542506bb9342a17094caa79c', 'platformio.ini': '91e5b446176fdb276770a478cf83ad6b81e855d475b5f9de69a0df20cc6eb5f4'}
+          for f,h in checks.items():
+              assert hashlib.sha256(Path(f).read_bytes()).hexdigest()==h, "Source changed: "+f
+          Path("wled00/PlaylistDJClock.h").write_text('#pragma once\n#include <stdint.h>\n#include <math.h>\nstruct PlaylistDJClock {\n  uint32_t last=0, lastEvent=0;\n  float prev[16]={}, fluxAvg=0, fast=0, slow=0, prevEnergy=0, presence=0, profile=0;\n  uint8_t slot=0, events=0, mood=0, candidate=0;\n  uint16_t votes=0;\n  bool initialized=false, heard=false, changed=false;\n};\nstatic float pdjClamp(float v,float lo=0.f,float hi=1.f){return v<lo?lo:(v>hi?hi:v);}\nstatic float pdjSmooth(float v,float target,float dt,float attack,float release){return v+(target-v)*dt/((target>v?attack:release)+dt);}\nstatic void pdjUpdate(PlaylistDJClock &s,const uint8_t *f,float volume,uint32_t now,uint8_t rate,uint8_t sens){\n  s.changed=false;\n  float sum=0,bass=0,flux=0;\n  for(unsigned i=0;i<16;i++){\n    float v=f[i]/255.f; sum+=v; if(i<4)bass+=v;\n    if(v>s.prev[i]) flux+=(v-s.prev[i])*(i<4?2.f:1.f);\n    s.prev[i]=v;\n  }\n  float energy=pdjClamp(.52f*bass/4.f+.48f*sum/16.f+.15f*pdjClamp(volume/100.f));\n  bool sound=isfinite(volume)&&volume>=1.f&&sum>.035f;\n  if(!s.initialized){s.initialized=true;s.last=now;s.fast=s.slow=energy;s.prevEnergy=energy;s.fluxAvg=flux/20.f;}\n  float dt=pdjClamp(float(uint32_t(now-s.last)),1,100);s.last=now;\n  s.presence=pdjSmooth(s.presence,sound?1.f:0.f,dt,55,260);\n  s.fast=pdjSmooth(s.fast,sound?energy:0.f,dt,160,400);\n  s.slow=pdjSmooth(s.slow,sound?energy:0.f,dt,2500,3500);\n  flux/=20.f;\n  float threshold=.012f+.030f*(1.f-sens/255.f);\n  bool onset=sound && (flux>s.fluxAvg*1.55f+threshold || energy-s.prevEnergy>threshold*1.3f) && (!s.lastEvent||uint32_t(now-s.lastEvent)>=230);\n  s.fluxAvg=pdjSmooth(s.fluxAvg,flux,dt,1200,1800);s.prevEnergy=energy;\n  uint8_t want=s.fast>(s.mood==2?.36f:.44f)?2:(s.fast>(s.mood>=1?.15f:.20f)?1:0);\n  if(want!=s.candidate){s.candidate=want;s.votes=0;} else s.votes=(uint16_t)pdjClamp(s.votes+dt,0,1000);\n  if(!sound){if(s.presence<.03f){s.heard=false;s.events=0;s.lastEvent=0;s.votes=0;}return;}\n  if(!s.heard){s.heard=true;s.mood=want;s.events=0;s.profile=s.fast;return;}\n  if(onset){s.lastEvent=now;if(s.events<255)++s.events;}\n  unsigned base=s.mood==2?8:s.mood==1?12:16;\n  unsigned limit=rate>=192?(base*3/4):rate<64?(base*2):base;\n  bool section=s.events>=2 && want!=s.mood && s.votes>=350;\n  bool drop=onset && s.events>=2 && s.fast>s.profile*1.5f+.09f && s.fast>s.slow*1.28f+.04f;\n  if(section||drop||(onset&&s.events>=limit)){\n    s.slot=(s.slot+1)%28;s.events=0;s.mood=want;s.profile=s.fast;s.changed=true;\n  }\n}\n')
+          impl='// Playlist DJ: one selectable effect, dispatching unmodified native WLED engines.\n#include "PlaylistDJClock.h"\n#include <new>\nstruct PDJEntry { uint8_t preset,fx,sx,ix,pal,grp,spc,c1,c2,c3,flags,m12,si; uint16_t offset; uint32_t colors[3]; };\nstatic const PDJEntry pdjEntries[28] = {\n  {1,155,255,255,2,5,0,128,128,16,1,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Freqmap\n  {2,141,255,92,2,1,0,128,128,16,1,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Freqpixels\n  {11,156,255,206,2,1,0,128,128,16,2,2,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Gravcenter\n  {12,156,255,206,11,1,0,128,128,16,0,2,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Gravcenter\n  {13,156,255,243,42,4,0,128,128,16,2,2,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Gravcenter\n  {14,157,131,192,12,1,0,128,128,16,0,3,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Gravcentric\n  {15,157,131,192,12,1,0,128,128,16,2,3,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Gravcentric\n  {4,158,255,195,69,1,0,128,128,16,2,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Gravfreq\n  {5,158,255,171,19,1,0,128,128,16,0,0,0,0,{0xff00ffUL,0x000000UL,0x000000UL}}, // Gravfreq\n  {17,132,128,192,35,1,0,128,128,16,2,2,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Gravimeter\n  {18,135,255,161,8,1,0,128,128,16,0,1,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Midnoise\n  {19,143,255,183,8,1,0,128,128,16,3,2,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Noisefire\n  {16,136,255,255,5,1,0,128,128,16,3,2,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Noisemeter\n  {6,145,162,255,19,10,5,128,128,16,3,0,0,0,{0xffffffUL,0x000000UL,0x000000UL}}, // Noisemove\n  {20,133,255,60,29,1,0,128,128,16,3,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Plasmoid\n  {8,212,225,91,199,2,4,46,0,0,14,0,0,0,{0xffffffUL,0x000000UL,0x000000UL}}, // PS GEQ 1D\n  {7,214,255,160,19,2,10,255,48,26,30,0,0,0,{0xffffffUL,0x000000UL,0x000000UL}}, // PS Sonic Stream\n  {21,144,255,51,29,1,0,255,60,16,2,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Puddlepeak\n  {23,144,244,0,12,1,0,40,255,16,2,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Puddlepeak\n  {22,134,255,0,2,1,0,128,128,16,2,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Puddles\n  {22,134,255,0,2,1,0,128,128,16,2,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Puddles\n  {10,148,255,21,19,1,0,9,70,16,2,0,0,0,{0xffffffUL,0x000000UL,0x000000UL}}, // Ripple Peak\n  {24,148,128,128,199,5,0,128,0,16,3,0,0,0,{0xff8500UL,0x000000UL,0x000000UL}}, // Ripple Peak\n  {9,185,128,128,6,2,0,128,128,16,2,1,0,0,{0xffffffUL,0x000000UL,0x000000UL}}, // Rocktaves\n  {10,148,255,21,19,1,0,9,70,16,2,0,0,0,{0xffffffUL,0x000000UL,0x000000UL}}, // Ripple Peak\n  {2,141,255,92,2,1,0,128,128,16,1,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Freqpixels\n  {23,144,244,0,12,1,0,40,255,16,2,0,0,0,{0xffe0a0UL,0x000000UL,0x000000UL}}, // Puddlepeak\n  {9,185,128,128,6,2,0,128,128,16,2,1,0,0,{0xffffffUL,0x000000UL,0x000000UL}}, // Rocktaves\n};\nstatic PlaylistDJClock pdjClock;\nstatic Segment *pdjChild=nullptr;\nstatic uint8_t pdjLoaded=255;\nstatic uint8_t pdjOwner=255;\nbool playlistDJNative=false;\nbool playlistDJPaletteOverride=false;\nstatic void pdjClear(){delete pdjChild;pdjChild=nullptr;pdjLoaded=255;pdjOwner=255;pdjClock=PlaylistDJClock{};}\nvoid WS2812FX::renderPlaylistDJ(Segment &parent){\n  // One full-strip, 1D director. Keep the UI mode and palette independent of native settings.\n  if(isMatrix || parent.length()!=104){parent.fill(BLACK);return;}\n  if(pdjOwner!=_segment_index || parent.call==0){pdjClear();pdjOwner=_segment_index;}\n  parent.grouping=1;parent.spacing=0;parent.reverse=false;parent.mirror=false;parent.offset=0;\n  um_data_t *audio=nullptr;\n  if(!UsermodManager::getUMData(&audio,USERMOD_ID_AUDIOREACTIVE)||!audio||audio->u_size<8||!audio->u_data){parent.fill(BLACK);return;}\n  for(unsigned j=0;j<8;j++)if(!audio->u_data[j]){parent.fill(BLACK);return;}\n  uint8_t bins[16];memcpy(bins,audio->u_data[2],16);\n  float volume=*static_cast<float*>(audio->u_data[0]);\n  if(!isfinite(volume)){parent.fill(BLACK);return;}\n  pdjUpdate(pdjClock,bins,volume,millis(),parent.speed,parent.intensity);\n  if(pdjClock.presence<.015f){parent.fill(BLACK);return;}\n  const auto &e=pdjEntries[pdjClock.slot];\n  if(!pdjChild || pdjLoaded!=pdjClock.slot || pdjChild->start!=parent.start || pdjChild->stop!=parent.stop){\n    delete pdjChild;pdjChild=nullptr;pdjLoaded=255;\n    pdjChild=new(std::nothrow) Segment(parent.start,parent.stop);\n    if(!pdjChild||!pdjChild->isActive()){delete pdjChild;pdjChild=nullptr;parent.fill(BLACK);return;}\n    pdjChild->refreshLightCapabilities();\n    pdjChild->mode=e.fx;pdjChild->grouping=e.grp;pdjChild->spacing=e.spc;pdjChild->offset=e.offset;\n    pdjChild->reverse=e.flags&1;pdjChild->mirror=e.flags&2;\n    pdjChild->speed=e.sx;pdjChild->intensity=e.ix;\n    pdjChild->custom1=e.c1;pdjChild->custom2=e.c2;pdjChild->custom3=e.c3;\n    pdjChild->check1=e.flags&4;pdjChild->check2=e.flags&8;pdjChild->check3=e.flags&16;\n    pdjChild->map1D2D=e.m12;pdjChild->soundSim=e.si;\n    int def=extractModeDefaults(e.fx,"pal");pdjChild->_default_palette=def>0?def:6;\n    pdjLoaded=pdjClock.slot;\n  }\n  Segment &child=*pdjChild;\n  // The original palette/primary color are used with Default; otherwise the app owns the palette.\n  child.palette=parent.palette?parent.palette:e.pal;\n  for(unsigned j=0;j<3;j++)child.colors[j]=(parent.palette>=2&&parent.palette<=5)?parent.colors[j]:e.colors[j];\n  if(e.fx>=_mode.size() || strncmp_P("RSVD",getModeData(e.fx),4)==0){parent.fill(BLACK);return;}\n  // Ripple/Puddle modify the shared FFT detector. Keep their saved parameters on entry.\n  _currentSegment=&child; child.beginDraw();\n  playlistDJNative=true;playlistDJPaletteOverride=parent.palette!=0;\n  _mode[e.fx]();\n  playlistDJNative=false;playlistDJPaletteOverride=false;\n  child.call++;\n  _currentSegment=&parent;\n  // Expand exactly as the native 1D segment compositor: grouping, spacing, reverse, mirror, offset.\n  parent.fill(BLACK);\n  unsigned len=child.length(),n=child.virtualLength(),g=child.groupLength();\n  uint8_t gate=uint8_t(255.f*pdjClamp(pdjClock.presence*1.35f));\n  for(unsigned k=0;k<n;k++){\n    uint32_t c=color_blend(BLACK,child.getPixelColorRaw(k),gate);\n    unsigned start=(child.reverse?n-1-k:k)*g;\n    for(unsigned j=0;j<child.grouping && start+j<len;j++){\n      unsigned x=start+j;parent.setPixelColorRaw((x+child.offset)%len,c);\n      if(child.mirror)parent.setPixelColorRaw((len-1-x+child.offset)%len,c);\n    }\n  }\n  parent.beginDraw();\n}\n'
+
+          def once(s,a,b):
+              assert s.count(a)==1, a
+              return s.replace(a,b)
+          p=Path('wled00/FX.h'); s=p.read_text()
+          s=once(s,'#define MODE_COUNT                     222','#define MODE_COUNT                     223')
+          s=once(s,'    Segment *_currentSegment;','    void renderPlaylistDJ(Segment &parent);\n    Segment *_currentSegment;')
+          p.write_text(s)
+          p=Path('wled00/FX.cpp');s=p.read_text()
+          a='void WS2812FX::setupEffectData() {'
+          s=once(s,a,'static void mode_playlist_dj() {} // rendered by service; old transition retains last frame\nstatic const char _data_FX_MODE_PLAYLIST_DJ[] PROGMEM = "Playlist DJ AUTO@Scene pace,Beat sensitivity;!,!,!;!;1f;sx=128,ix=128,pal=0,rev=0,mi=0";\n'+a)
+          a='  addEffect(FX_MODE_MORSECODE, &mode_morsecode, _data_FX_MODE_MORSECODE);'
+          s=once(s,a,a+'\n  addEffect(222, &mode_playlist_dj, _data_FX_MODE_PLAYLIST_DJ);')
+          a='void mode_noisefire(void) {'
+          s=once(s,a,'extern bool playlistDJNative;\nextern bool playlistDJPaletteOverride;\n'+a)
+          a='ColorFromPalette(myPal, index, volumeSmth*2, LINEARBLEND)'
+          s=once(s,a,'ColorFromPalette(playlistDJPaletteOverride ? SEGPALETTE : myPal, index, volumeSmth*2, LINEARBLEND)')
+          a='if (SEGENV.call == 0) {\n    SEGMENT.custom1 = *binNum;\n    SEGMENT.custom2 = *maxVol * 2;\n  }'
+          # Declaration needs to precede ripple (which is earlier than Noisefire).
+          s=s.replace('extern bool playlistDJNative;\nextern bool playlistDJPaletteOverride;\n','')
+          a0='void mode_ripplepeak(void) {'
+          s=once(s,a0,'extern bool playlistDJNative;\nextern bool playlistDJPaletteOverride;\n'+a0)
+          # There may be other effects with identical initialization: limit to Ripple Peak region.
+          start=s.index('void mode_ripplepeak(void) {'); end=s.index('static const char _data_FX_MODE_RIPPLEPEAK',start)
+          part=s[start:end];part=once(part,a,a.replace('SEGENV.call == 0','SEGENV.call == 0 && !playlistDJNative'));s=s[:start]+part+s[end:]
+          p.write_text(s)
+          p=Path('wled00/FX_fcn.cpp');s=p.read_text()
+          a='void WS2812FX::service() {';s=once(s,a,impl+'\n'+a)
+          a='  _isServicing = true;'
+          # only insert at service() entry (avoid duplicate possible occurrences)
+          start=s.index('void WS2812FX::service() {'); end=s.index('// https://en.wikipedia.org/wiki/Blend_modes',start)
+          part=s[start:end];part=once(part,a,a+'\n  if (pdjOwner!=255 && (pdjOwner>=_segments.size() || _segments[pdjOwner].mode!=222 || !_segments[pdjOwner].isActive())) pdjClear();')
+          a='        _mode[seg.mode]();'
+          part=once(part,a,'        if (seg.mode==222) renderPlaylistDJ(seg); else _mode[seg.mode]();')
+          s=s[:start]+part+s[end:];p.write_text(s)
+          p=Path('wled00/src/WLEDpixelBus/RmtHiDriver.cpp');s=p.read_text()
+          a='#define RMTMEM_WORD(chan, idx) RMTMEM.chan[chan].data32[idx]';b='#define RMTMEM_WORD(ch, idx) RMTMEM.chan[ch].data32[idx]'
+          assert s.count(a)+s.count(b)==2;p.write_text(s.replace(a,b))
+          p=Path('wled00/src/WLEDpixelBus/WLEDpixelBus_RMT.cpp');s=p.read_text();a='  gpio_func_sel((gpio_num_t)_pin, PIN_FUNC_GPIO);';s=once(s,a,'#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5,0,0)\n'+a+'\n#endif');p.write_text(s)
+          print('Playlist DJ inserted: 28 original entries, 23 original preset IDs')
+          PYCODE
+      - name: Build ESP32 V4
+        run: pio run -e esp32dev_V4
+      - name: Check and package OTA application
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          b=Path('.pio/build/esp32dev_V4/firmware.bin').read_bytes()
+          assert b and b[0]==0xe9 and len(b)<=0x180000
+          out=Path('music_output');out.mkdir(exist_ok=True)
+          n='WLED_Playlist_DJ_AUTO_ESP32_V4_TEST.bin'
+          (out/n).write_bytes(b)
+          (out/'SHA256.txt').write_text(hashlib.sha256(b).hexdigest()+'  '+n+'\n')
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Playlist-DJ-AUTO-ESP32-V4-TEST
+          path: music_output/
+          if-no-files-found: error
