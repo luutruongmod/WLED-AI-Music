@@ -1,0 +1,511 @@
+name: PARTYBOX AI - Standalone A2DP trial 01 (BUILD ONLY)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: pip install platformio==6.1.18
+      - name: Create standalone trial project
+        run: |
+          mkdir -p trial/src trial/include
+          cat > trial/platformio.ini <<'INI'
+          [env:partybox_ai_trial]
+          platform = espressif32@6.13.0
+          board = esp32dev
+          framework = arduino
+          board_build.partitions = original.csv
+          board_upload.maximum_size = 1572864
+          board_build.flash_mode = dio
+          board_upload.flash_size = 4MB
+          lib_deps = bblanchon/ArduinoJson@6.21.5
+          build_flags = -DCORE_DEBUG_LEVEL=0
+          INI
+          cat > trial/original.csv <<'CSV'
+          # Name,   Type, SubType, Offset,  Size, Flags
+          nvs,      data, nvs,     0x9000,  0x5000,
+          otadata,  data, ota,     0xe000,  0x2000,
+          app0,     app,  ota_0,   0x10000, 0x180000,
+          app1,     app,  ota_1,   0x190000,0x180000,
+          spiffs,   data, spiffs,  0x310000,0xF0000,
+          CSV
+          cat > trial/src/main.cpp <<'CPP'
+          #include <Arduino.h>
+          #include <WiFi.h>
+          #include <WebServer.h>
+          #include <LittleFS.h>
+          #include <ArduinoJson.h>
+          #include <esp_ota_ops.h>
+          #include <esp_timer.h>
+          #include "voice.h"
+          #include <sdkconfig.h>
+          #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+          #error "PARTYBOX: this framework does not include Classic Bluetooth/Bluedroid"
+          #endif
+          #include <esp_bt.h>
+          #include <esp_bt_main.h>
+          #include <esp_bt_device.h>
+          #include <esp_gap_bt_api.h>
+          #include <esp_a2dp_api.h>
+          #include <esp_heap_caps.h>
+          #include <atomic>
+          #include <cstring>
+
+          namespace PB {
+          enum Phase { Off, Starting, Idle, Scan, Connecting, Linked, Checking, Playing, Suspending, Fault, NotFound, LowHeap };
+          enum Action { None, Find, Tone, Voice, Stop, Disconnect };
+          static std::atomic<int> phase{Off}, action{None}, err{0};
+          static std::atomic<bool> initialized{false}, found{false}, toneOn{false};
+          static std::atomic<uint32_t> remaining{0}, started{0};
+          static esp_bd_addr_t peer{};
+          static uint32_t osc=0;
+          static std::atomic<bool> voiceMode{false};
+          static uint32_t totalFrames() { return voiceMode.load() ? (uint32_t)sizeof(voicePcm)*4 : 110250; }
+          static bool samePeer(const uint8_t *bda) { return found.load() && memcmp(peer,bda,6)==0; }
+          static void failure(esp_err_t e) { toneOn=false; err=(int)e; phase=Fault; }
+          static bool ok(esp_err_t e) { if(e==ESP_OK)return true; failure(e);return false; }
+          static void state(int p) { started=millis(); phase=p; }
+          static bool nameMatches(const uint8_t *p, size_t n) {
+            static const char target[]="INFINITY";
+            while(n && p[n-1]==0)--n;
+            return n==sizeof(target)-1 && memcmp(p,target,n)==0;
+          }
+          static void gap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_BT_GAP_DISC_RES_EVT: {
+                if(phase!=Scan || found.load())break;
+                bool match=false;
+                for(int i=0;i<p->disc_res.num_prop;i++) {
+                  const auto &v=p->disc_res.prop[i];
+                  if(!v.val || v.len<=0)continue;
+                  if(v.type==ESP_BT_GAP_DEV_PROP_BDNAME) match |= nameMatches((const uint8_t*)v.val,v.len);
+                  if(v.type==ESP_BT_GAP_DEV_PROP_EIR && v.len>=240) {
+                    uint8_t n=0;
+                    uint8_t *s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME,&n);
+                    if(!s) s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME,&n);
+                    if(s)match |= nameMatches(s,n);
+                  }
+                }
+                if(match) {memcpy(peer,p->disc_res.bda,6);found=true;esp_bt_gap_cancel_discovery();}
+                break;
+              }
+              case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+                if(p->disc_st_chg.state==ESP_BT_GAP_DISCOVERY_STOPPED && phase==Scan) {
+                  if(!found.load())state(NotFound);
+                  else {state(Connecting);ok(esp_a2d_source_connect(peer));}
+                }
+                break;
+              case ESP_BT_GAP_PIN_REQ_EVT: {
+                esp_bt_pin_code_t code={ '0','0','0','0' };
+                bool accept=samePeer(p->pin_req.bda) && !p->pin_req.min_16_digit;
+                esp_bt_gap_pin_reply(p->pin_req.bda,accept,accept?4:0,code);break;
+              }
+              case ESP_BT_GAP_CFM_REQ_EVT:
+                esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda,samePeer(p->cfm_req.bda));break;
+              default:break;
+            }
+          }
+          static int32_t audio(uint8_t *data,int32_t len) {
+            if(!data || len<=0)return 0;
+            memset(data,0,len);
+            if(!toneOn.load())return len;
+            uint32_t rem=remaining.load();
+            // Quiet 440 Hz triangle wave, stereo, ~2.5 seconds; fade at both ends.
+            for(int32_t i=0;i+3<len && rem && toneOn.load();i+=4,--rem) {
+              osc+=440; if(osc>=44100)osc-=44100;
+              int32_t v=osc<22050?(int32_t)osc*2:88200-(int32_t)osc*2;
+              int32_t sample=(v-22050)*1200/22050;
+              const uint32_t total=totalFrames(), fade=2205;
+              if(voiceMode.load()) sample=(int32_t)voicePcm[(total-rem)/4]*48;
+              uint32_t edge=rem<total-rem?rem:total-rem;
+              if(edge<fade) sample=sample*(int32_t)edge/(int32_t)fade;
+              uint16_t u=(uint16_t)(int16_t)sample;
+              data[i]=data[i+2]=u&255;data[i+1]=data[i+3]=u>>8;
+            }
+            remaining=rem;
+            if(!rem)toneOn=false;
+            return len;
+          }
+          static void a2dp(esp_a2d_cb_event_t event,esp_a2d_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_A2D_CONNECTION_STATE_EVT:
+                if(!samePeer(p->conn_stat.remote_bda))break;
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_CONNECTED)state(Linked);
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_DISCONNECTED){toneOn=false;remaining=0;state(Idle);}
+                break;
+              case ESP_A2D_MEDIA_CTRL_ACK_EVT:
+                if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY && phase==Checking) {
+                  if(p->media_ctrl_stat.status==ESP_A2D_MEDIA_CTRL_ACK_SUCCESS){remaining=totalFrames();toneOn=true;state(Playing);if(!ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START)))toneOn=false;}
+                  else {err=-3;state(Linked);}
+                } else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_START && p->media_ctrl_stat.status!=ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {toneOn=false;err=-4;state(Linked);}
+                else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_SUSPEND && phase==Suspending){if(p->media_ctrl_stat.status!=ESP_A2D_MEDIA_CTRL_ACK_SUCCESS)err=-5;state(Linked);}
+                break;
+              default:break;
+            }
+          }
+          static void scan() {
+            if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<28000){state(LowHeap);err=-2;return;}
+            found=false;err=0;state(Scan);ok(esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,8,0));
+          }
+          static void initTask(void*) {
+            do {
+              if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<90000 || heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<32000){err=-2;state(LowHeap);break;}
+              if(esp_bt_controller_get_status()!=ESP_BT_CONTROLLER_STATUS_IDLE){failure(ESP_ERR_INVALID_STATE);break;}
+              // No BLE used by this WLED build. Free BLE controller memory until reboot.
+              (void)esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+              esp_bt_controller_config_t cfg=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+              cfg.mode=ESP_BT_MODE_CLASSIC_BT;
+              if(!ok(esp_bt_controller_init(&cfg)))break;
+              if(!ok(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT)))break;
+              if(!ok(esp_bluedroid_init()))break;
+              if(!ok(esp_bluedroid_enable()))break;
+              if(!ok(esp_bt_dev_set_device_name("PARTYBOX ULTRA")))break;
+              if(!ok(esp_bt_gap_register_callback(gap)))break;
+              if(!ok(esp_a2d_register_callback(a2dp)))break;
+              if(!ok(esp_a2d_source_register_data_callback(audio)))break;
+              if(!ok(esp_a2d_source_init()))break;
+              initialized=true;
+              // Give the BT task time to finish asynchronous profile setup before discovery.
+              vTaskDelay(pdMS_TO_TICKS(700));scan();
+            } while(false);
+            vTaskDelete(nullptr);
+          }
+          static const char* stateText(int p){switch(p){case Off:return "off";case Starting:return "starting";case Idle:return "idle";case Scan:return "scanning";case Connecting:return "connecting";case Linked:return "connected";case Checking:return "checking";case Playing:return "testing";case Suspending:return "stopping";case Fault:return "error";case NotFound:return "not_found";case LowHeap:return "low_heap";default:return "unknown";}}
+
+          } // namespace PB
+          static WebServer web(80);
+          static bool restoreArmed=false;
+          static char settingsPin[5]{};
+          static const uint32_t trialMs=180000;
+          static uint32_t trialStart=0;
+          static esp_timer_handle_t trialTimer=nullptr;
+          static void returnToWled(void*) { esp_restart(); }
+          // Select the previous, validated application BEFORE Wi-Fi or Bluetooth.
+          // This is a proposed trial mechanism, not a guarantee of hardware recovery.
+          static bool armReturn() {
+            const esp_partition_t *running=esp_ota_get_running_partition();
+            const esp_partition_t *other=esp_ota_get_next_update_partition(nullptr);
+            if(!running || !other || running->size!=0x180000 || other->size!=0x180000 ||
+               !((running->address==0x10000 && other->address==0x190000)||(running->address==0x190000 && other->address==0x10000))) return false;
+            esp_app_desc_t desc{};
+            if(esp_ota_get_partition_description(other,&desc)!=ESP_OK) return false;
+            // Refuse to run Bluetooth unless the alternate app is identifiable as WLED.
+            uint8_t head[1024];
+            if(esp_partition_read(other,0,head,sizeof(head))!=ESP_OK) return false;
+            bool marker=false;
+            for(size_t i=256;i+4<=sizeof(head);++i) if(head[i]==0x53 && head[i+1]==0x54 && head[i+2]==0x53 && head[i+3]==0x57){marker=true;break;}
+            if(!marker) return false;
+            if(esp_ota_set_boot_partition(other)!=ESP_OK) return false;
+            const esp_partition_t* boot=esp_ota_get_boot_partition();
+            if(!boot || boot->address!=other->address) return false;
+            esp_timer_create_args_t args{}; args.callback=returnToWled; args.name="return_wled";
+            if(esp_timer_create(&args,&trialTimer)!=ESP_OK || esp_timer_start_once(trialTimer,180000000ULL)!=ESP_OK){esp_restart();return false;}
+            trialStart=millis();return true;
+          }
+          static bool loadWifi() {
+            // Read configuration only. Never format the original filesystem.
+            if(!LittleFS.begin(false,"/littlefs",4,"spiffs")) return false;
+            char ssid[33]{}, pass[65]{};
+            IPAddress ip,gw,sn;
+            bool success=false;
+            {
+              StaticJsonDocument<384> filter; filter["nw"]["ins"][0]["ssid"]=true;filter["nw"]["ins"][0]["psk"]=true;
+              filter["nw"]["ins"][0]["ip"]=true;filter["nw"]["ins"][0]["gw"]=true;filter["nw"]["ins"][0]["sn"]=true;
+              DynamicJsonDocument doc(8192);
+              File f=LittleFS.open("/cfg.json","r");
+              if(f && !deserializeJson(doc,f,DeserializationOption::Filter(filter))) {
+                JsonObject cfg=doc["nw"]["ins"][0];
+                strlcpy(ssid,cfg["ssid"]|"",sizeof(ssid)); strlcpy(pass,cfg["psk"]|"",sizeof(pass));
+                for(int i=0;i<4;i++){ip[i]=cfg["ip"][i]|0;gw[i]=cfg["gw"][i]|0;sn[i]=cfg["sn"][i]|0;}
+                success=ssid[0];
+              }
+              if(f) f.close();
+              doc.clear();filter.clear();filter["nw"]["ins"][0]["psk"]=true;filter["pin"]=true;
+              File sec=LittleFS.open("/wsec.json","r");
+              if(sec && !deserializeJson(doc,sec,DeserializationOption::Filter(filter))){
+                const char *s=doc["nw"]["ins"][0]["psk"]; if(s)strlcpy(pass,s,sizeof(pass));
+                strlcpy(settingsPin,doc["pin"]|"",sizeof(settingsPin));
+              } else success=false;
+              if(sec)sec.close();
+            }
+            LittleFS.end();
+            if(!success)return false;
+            WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);
+            if((uint32_t)ip && (uint32_t)gw && (uint32_t)sn) WiFi.config(ip,gw,sn);
+            WiFi.begin(ssid,pass);memset(pass,0,sizeof(pass));
+            uint32_t start=millis();while(WiFi.status()!=WL_CONNECTED && millis()-start<22000)delay(100);
+            return WiFi.status()==WL_CONNECTED;
+          }
+          static bool allowed(bool post=false) {
+            uint32_t mask=(uint32_t)WiFi.subnetMask();
+            if(!restoreArmed || !mask || (((uint32_t)web.client().remoteIP()&mask)!=((uint32_t)WiFi.localIP()&mask))){web.send(403,"text/plain","Local WiFi only");return false;}
+            if(settingsPin[0] && !web.authenticate("partybox",settingsPin)){web.requestAuthentication();return false;}
+            if(post && (!web.hasHeader("Origin") || web.header("Origin")!=String("http://")+web.hostHeader())){web.send(403,"text/plain","Origin denied");return false;}
+            return true;
+          }
+          static const char page[] PROGMEM=R"HTML(<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PARTYBOX AI TEST</title><style>body{color:#f0f2f6;background:#14171e;font:16px system-ui;max-width:520px;margin:24px auto;padding:16px}section{background:#232833;padding:20px;border-radius:16px}button{width:100%;padding:14px;margin:6px 0;background:#303a47;color:white;border:1px solid #687483;border-radius:10px;font:inherit}button:disabled{opacity:.4}#find{background:#b8fc55;color:#111}small{color:#bec8d2}h1{margin-bottom:5px}</style><h1>PARTYBOX AI</h1><small>INFINITY 路 A2DP 路 TRIAL 01</small><p>Th峄� nghi峄噈 t岷 th峄漣; WLED s岷� 膽瓢峄 kh峄焛 膽峄檔g l岷 sau 3 ph煤t.</p><section><h2 id="state">膼ang 膽峄峜鈥�</h2><p id="info"></p><button id="find">Qu茅t v脿 k岷縯 n峄慽 INFINITY</button><button id="tone">Ph谩t 芒m th峄�</button><button id="voice">Ph谩t c芒u ch脿o ti岷縩g Vi峄噒</button><button id="stop">D峄玭g 芒m</button><button id="disconnect">Ng岷痶 Bluetooth</button><button id="return">Tr峄� l岷 WLED ngay</button><p id="msg"></p></section><p>Ng岷痶 Bluetooth INFINITY tr锚n 膽i峄噉 tho岷 tr瓢峄沜 khi k岷縯 n峄慽. Gi岷 芒m l瓢峄g tr锚n loa. Ch瓢a c贸 AI, ch瓢a ch岷 LED trong phi锚n th峄�.</p><script>const $=x=>document.getElementById(x),ids=['find','tone','voice','stop','disconnect','return'];let busy=false;const labels={off:'Bluetooth ch瓢a b岷璽',starting:'膼ang kh峄焛 t岷',idle:'Ch瓢a k岷縯 n峄慽',scanning:'膼ang t矛m loa',connecting:'膼ang k岷縯 n峄慽',connected:'膼茫 k岷縯 n峄慽 INFINITY',checking:'膼ang chu岷﹏ b峄�',testing:'膼ang ph谩t',stopping:'膼ang d峄玭g',error:'L峄梚 Bluetooth',not_found:'Kh么ng t矛m th岷 INFINITY',low_heap:'Thi岷縰 RAM'};async function refresh(){try{let r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);let s=await r.json();$('state').textContent=labels[s.phase]||s.phase;$('info').textContent=`RAM ${Math.round(s.heap/1024)} KiB 路 WLED tr峄� l岷 sau ${s.sec}s 路 l峄梚 ${s.err}`;for(let id of ids)$(id).disabled=busy||!(id==='return'||id==='find'&&['off','idle','not_found'].includes(s.phase)||['tone','voice'].includes(id)&&s.phase==='connected'||id==='stop'&&['checking','testing'].includes(s.phase)||id==='disconnect'&&['checking','testing','connected'].includes(s.phase));}catch(e){$('state').textContent='M岷 k岷縯 n峄慽 / 膽ang tr峄� l岷 WLED';for(let id of ids)$(id).disabled=true;}}for(let id of ids){$(id).disabled=true;$(id).onclick=async()=>{if(busy)return;busy=true;try{let r=await fetch('/cmd?cmd='+id,{method:'POST'});$('msg').textContent=await r.text();}catch(e){$('msg').textContent='M岷 k岷縯 n峄慽';}finally{busy=false;refresh();}}}refresh();setInterval(refresh,1200);</script></html>)HTML";
+          void setup(){
+            Serial.begin(115200);
+            restoreArmed=armReturn();
+            if(!restoreArmed){Serial.println("Return not armed; no Bluetooth test");return;}
+            if(!loadWifi()){esp_restart();return;}
+            const char* headers[]={"Origin"};web.collectHeaders(headers,1);
+            web.on("/",HTTP_GET,[]{if(allowed())web.send_P(200,"text/html; charset=utf-8",page);});
+            web.on("/status",HTTP_GET,[]{if(!allowed())return;uint32_t age=millis()-trialStart;char s[240];snprintf(s,sizeof(s),"{\"phase\":\"%s\",\"heap\":%u,\"largest\":%u,\"err\":%d,\"sec\":%u}",PB::stateText(PB::phase.load()),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),PB::err.load(),(unsigned)(age>=trialMs?0:(trialMs-age)/1000));web.send(200,"application/json",s);});
+            web.on("/cmd",HTTP_POST,[]{if(!allowed(true))return;using namespace PB;String c=web.arg("cmd");int p=phase.load(),a=None;
+              if(c=="return"){web.send(200,"text/plain","Returning to WLED");delay(150);esp_restart();return;}
+              if(c=="find"&&(p==Off||p==Idle||p==NotFound))a=Find;
+              else if(c=="tone"&&p==Linked)a=Tone;
+              else if(c=="voice"&&p==Linked)a=Voice;
+              else if(c=="stop"&&(p==Playing||p==Checking))a=Stop;
+              else if(c=="disconnect"&&(p==Linked||p==Playing||p==Checking))a=Disconnect;
+              int expected=None;if(a==None||!action.compare_exchange_strong(expected,a)){web.send(409,"text/plain","Unavailable");return;}web.send(202,"text/plain","Accepted");});
+            web.begin();
+          }
+          void loop(){if(!restoreArmed){delay(250);return;}web.handleClient();
+              using namespace PB;int a=action.exchange(None);int p=phase.load();
+              if(a==Find && (p==Off||p==Idle||p==NotFound)) {
+                if(initialized.load())scan();else {state(Starting);if(xTaskCreate(initTask,"pb_bt_init",4096,nullptr,1,nullptr)!=pdPASS)failure(ESP_ERR_NO_MEM);}
+              } else if((a==Tone||a==Voice) && p==Linked){voiceMode=(a==Voice);err=0;state(Checking);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY));}
+              else if(a==Stop && (p==Playing||p==Checking)){toneOn=false;remaining=0;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if(a==Disconnect && (p==Linked||p==Playing||p==Checking)){toneOn=false;remaining=0;state(Connecting);ok(esp_a2d_source_disconnect(peer));}
+              p=phase.load();uint32_t age=millis()-started.load();
+              if(p==Playing && (!toneOn.load()||age>8000)){toneOn=false;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if((p==Checking||p==Suspending) && age>6000){toneOn=false;err=-6;state(Linked);}
+              else if(p==Connecting && age>20000){toneOn=false;err=-7;state(Fault);esp_a2d_source_disconnect(peer);}
+              else if(p==Scan && age>25000){err=-8;state(Fault);esp_bt_gap_cancel_discovery();}
+
+            delay(2);
+          }
+          CPP
+          python3 - <<'PYVOICE'
+          import base64,zlib
+          from pathlib import Path
+          b=zlib.decompress(base64.b64decode("""
+          eNrtfdmWHMd1YGTknlmZtVf13kCjsRAEd1CiRO2yZEv22J6X+YI58zY/Mj8wr3PmZR7mnLE93mTtIk2J4gKKAAk0tm4AvdeelZV7
+          RubcG5nVaJCUPQ9z5vjYHRIb3VWZeW/cuHH3G0nIv7CRz/9HCRUozSlNJSGXU4VR+IxJmUjEXMwoEQQiwgVEIDQXKf4ikkxNpZyK
+          qZzRPFNSKZNIosViLpBMzOAZGVxGGRUIg8/wllyC7wQqwF0kl5hIiAhg4bYMgMBjRIHJiQhfinAtPIVmhBJCU5nJQi4SeGQuAHZM
+          BCwofAIoI1bwG1PgEkANHg/IZio8UEgFAJ6psUgZfC4xLRXzxIzMQCc5fJ1LqZro8C2gKqeAi5ABDomaEzlW8F6JiKkC6MBkcjmX
+          xEyJpByIAdMVMjmRmEAzJQHkhZwjAnOEqRCRAQVzKQOCAfUkpBvJYZJATAApM/iL4LRgOnARzBjuJUxCmEhqKVcSLdIyqsRGKMcy
+          3JTBOlExlxI5F9RISRh8nMCEceGIAOSAXzMlx0lmVE1kinQGAsIQUzXQ81xLDM+IBS2E+SKJ4IEioJTBatFQSXFZJQYQ1VSBZWDV
+          cdMTFN8KdSR0rjIqJZqvEVgdis8FQqmAMpPyDFCNYU5AF6aHRiwRpgIRgB5MgdUCAjFKAYweA7lkeD4gDcQWkSOImKiwJBQfB7wj
+          5DAl/EdE+sAy5znOG66TgWeAuHwNYyWRCTColsqUc43hVyJJCk3fiJESQBDEjMDk4KkJcJQSGQmVQ8s1U2RCII2USlKqiLkCdIDv
+          U1iVVAIOTwFHwtc3E1I9UhgsICwuEFUCzNVYkpgaGimFvUCkRA90lmswK9wbsCywIxKV5bCMQFkBuAcgawmuKewm4HbkF5gF0BDu
+          UGD9JFwnYBe+keASGRhRoglsDmAA4DQ5NAIjgmnKeC8sNhIEMBZgGlSEAf8A6JyxLA3DJIqiMEpS4CViVFTVrtcaVdOybCsLFMWd
+          TB13MhgNR0HoTIH6GZU1XVU1VdclKgHVs4ylaZIkKQyWZVkJDWVEOThsKkqSJMuyJIkIPA2T1He92SzwZ15I5SStdm2zvbi4vlRr
+          NBcX/FHNONrvD8Z72/v7R+5kfyxJQapXKoZmA3aGpOoiwMoA+xgmEMUJQj+BfQoyzFdSFFVV4T+QBkRIZn7oOG6v7/nuaKLaSdze
+          6HbOr1947XK7u/T8ub3BBfnm/YPjvQ9vPHq403v0wNfDodKp6npzpW42q3pFg8fmsR9EwcwLwhCAM5w3cNAcdIYbTADAqqbpZkVX
+          NV0RMsb86ax34I0e7Dqh88Tt2KH+3OVzL187/60fXl5cfv17k3cvXfr1Lx8fbP/D39zb+u3tu7dHqrNrnrfl6rnLdX1t2bRMSaJp
+          6Af+1Jl5nhdEccpQSuHq4q7OkAgZSk2ArRu6YVkG4CCTJI2m3vjRINy9dxzEh3vmYkbOXTn3wqtrr/zpq4sLV35g/8r8yv0fbx/t
+          vfPXd3Y+uLN9+1CK97K1hmQsbrbV7krFrEiimEUwYW8Ky+YXsDNSAIfp53zxQfQWwHXNqJiqoikUGMR3/eP9wNnenSburt81I/vi
+          uXMvXVj75tdX2otffvXezmvGL28d9+7/5P39O588ebgTS4NRc1GVa2srWmW5rpkqFUkCtA6BZcLgFGzCYRMOG5YAOFwGqquaoSuy
+          ApsgZaEXjo/8YP/ATaNjt24n6urywsVzrWuvL9fql16a3FvvfnJnNDn66OPe3oOjwz1f8kZqS6V6q6srjSo8jIKwBxZPwgC5DXgd
+          1/tEE5bcxjcYcDmwuKJIuM1gh6WAseOm3tBNstAhtpiZrWpzsVbfWLGMynrryF/OHg09b7B95Pb7zmjCyCzUDYGqtkkVS5UUETUW
+          zJWVW4zNNxkXc/PNjcCRBRAh4DNWXJpmnCCwA2TcAZpuVOwqjFqtVrUMDXdvHMymk/F4PIHhuJ4Py4sMzeEgOfHmct/yjYurXA4O
+          WpgPwAREAQNREMdcHJQPAPhfBN3UZNC3SeAhdAD9LPSTuzl4qYBOSyBPgT+ddgG7BM4lUf65qVu2zeEXUy+B47RhTGcl8BL609sL
+          4AX0E5GWPzWE8pLeCR9Pp12APoENA8DbIL9g3nkaBZ47BbAw3BlCRhl2auJz4CfS+hlx+hR0udbJnDOKWynCBuAAXTPMchiaKgFo
+          FocByN0ZiA8+ZwDLacb4ip/cPwf8zKy54XA2/pWP/On/cq5UwOYFQxT/BruYswNuRDAHwQpFzgRbJxMZGG1wFfzKv0RbDD+iaIFk
+          +AD+IWWEgi2Y0uIDsJgytCpxA4NZN38k2C1go8FdYLGKBGy9LIcv5RhulAjaSfAYhAXmlpyAu0HBdqEIGS+Fh+ZMTAUuGmkiMwAi
+          pQQNHrgTkZF8ER5HUoXEYKDSPNETtF7BZmRgoDOwNeFKMPpS9CNyBAbGEVPyCMxlMIHSHPwV2CMxPAhMgQSBBFoA5jZacTADdEKA
+          IGjcwkQJAXMuMUOgFBMkz4wFoFUu+Qr11SzWk0iHycRGlKtpoIIbFeSy4gN9JBKrIVFyT9GmKgCUZ2YW6D5avaIYqZFIYwCZck+J
+          ocEJRmtKYiMA2xtMyLQSJJUk1WaykMiyl5shkxl4AjQUlDSmSkjQ2yISEAr9rhhmnEiwMLiiiQQLF4sAKDFdUQ5A94ZKoEeERkos
+          p2C/S6EKswbvJ5EyWM9E4LQWpRAN5xisVpqnyBIM3KFAy5gcUVwAmQEhDUeWcOqKAE4Fy3E+OWg4JUuVQAVaw1OlmIENDnSB1RDQ
+          3QGmgiWC5YD/wK3KUzXDBQJjGRY3Bos+Zch+sPBwHfh5EWLMcPkExvQ8MBgDiuXgtswUIWFAQJmmWiTK4NkA5jH4aKkYAc3RplAD
+          UYlw4QRUNGIkyPgBPF3xZREInoOlDasjAgqwtjGsITgvqQZTAJKAX5aAR5GLIdAQeEXJmJakgsoygRWMCBIbTReQsIAvCG7AEpQM
+          8DDokDSnYLXANwyM8oyrH90gYZiLImw+q2ZJQaJL/mTsEzRtqK4ksyCOQfpTVVME0ARRGAOHK7IkZGkcxbAxQIHCwxOwUnOK5jf/
+          Pc1FBAS/gymVi6ApYM3RwAHHRNMURWbeLEhBAyiGVVO8KZOlLE7NhY7NRnlddI4PplShSSRUKul44gZgi1MFTMQkCHx8iKKDxYu6
+          Jkzw6eA1pTAjDlUBqDGHWmAAJhVioKkKBfMyAJQlzTA0Gs7ASYD1t2o1izmBpOaBnzfWulbcJy3JOXw8FAxdCGO1Sqej4YSBlSIr
+          hpb5oNtiIiEGaCv7YQp/IAZoP6ZAGzQLE8QGpqorIthAQZjCRE1DBrMelGIiVaq2KUV+HLmuRztL7Wo+DnQzGQyT9vMXO+L+oLOQ
+          HG190pebLXnmazXi9HYPEqNW0yVVStzJ2IkkA7wVhUSzKVBH0k0DGC/w/AhWyjBUAa34OBdVxBJMVC9kErg3upTBDVM/N6pgK0gs
+          jUa9SVpb61bU2BNtabg7Es+9slnPHh9314TR/Q+3k/pqi01iXY5mxzu93F7oGJIQgXExcZlWrds6jWfg7kRErVimnIfudBYRxUDU
+          Ym86DZhsVquGmMzG4xnMu96sG8QfHfenmVGrN9o1MZo8ftDL25fWdBX8zIZ2dPNheu5b31xTex9MXrhEhx/+6EOn/eIVbTzNEz8e
+          3d12tfXLK1XJPTjoDyeJ1lxcrCvR8PBo6BGj0W6YNJwMBtNYsprNqpLOxqNpRA1wOnUSTAZDN1VqnW5TS53eUd/N9FpndbWWDHbv
+          PwmN7oot1toV03B+9+6e/coPvt4lB78dvnjN8D/92589kF5886I0c4+fTJPBwSStbmws1tjBw8fHTqo1ugstI3cO944cpjc6LQum
+          1R9MIrFSb1S13Bv2Bi5+0a7J0fjocBBI9aXVhUruHu8dDAK5vnRhs5P29+5vzxS7U5VbFxZt3b3xk0/laz/808uye+Pjxa90ydFP
+          /uLd/uI331xMpr2Hu4E/mPjCwoXlTmX2+OGTvk/tzmK3KkcjIIxPK61OAyndxxlb9bqlMN+ZTIMcPXBTjKfD4TQSrSZeFYz7/UkI
+          tywuN8lkcLQ/BX6yFH1xuapm+x9+7C+89K1XK/Hx74aXLleEvbfe2XIWr1+tZsFgdxiBm+2T5kKrWYn6sAh+rlZbTVuFOZegaxUZ
+          QI+nQSabNrjWWTCdOD6TK7W6rWb+eDCCy6rtTl1jM0QkFk3w0BuKe9Tr9VLLqlRUkAsa8R9/eF/ZvP6dF4TJ7vvD56+1KoO33765
+          V3nxalPOpkcjwGQ29s1Wc7Et+cAPY5+p1SauO1ABGAKYoGTXiRvlMrquuB/B4cPNCb4kTQPk3lypVKumDGiC2R6Lht1oWlIy7k89
+          n4LDqet2ty74w0d3juyLL7y+KYTj+7P1JVUefPjh7Sfy5uXlmuIfHDluAM6ZrAEKFTFxxxOcvwZeK1gYKDSSXELHmRYyDIQbSEUU
+          IbBrMQYCxjQBiRbGjMr8uixGtzSTYdfrIHbcacxAjghSvbN4rh0dPdq63W+8+PrXXq1R4ajf7mZs/OHb7/2uV790+dySMXq0f9iP
+          QT+CPaGqMhf/IUiKQnSn6HDmhZOVofLIuJXOvSFu9HObnX+bFc4H/xX0mojSHn3BBCyFBIRNq1uvKuNHO4/2vdqVV65f36jVpCmp
+          xKPR/ffev3FnrC2snT/fzP1pr+96EegqULwEvVqxfD4qqQQVK6ovwr1SlgvlX6jAMq5wULUVGgepo4LPw+IARGuUEhloDNoGNYRp
+          CuF078693VHWvvaVb3z7q8+dX1FTGu49vP3rX/zq1zePMnvxwuXVukmjAPQaA/0EImsWogitAENIXMME8E3OJ42hKMYRQH3KcU15
+          MISWtBEo+mSoG5MowEWGpVR1DT4BVQsLLJPQHQFnBsRa2ti8uLHUrCk5SZ3h0aMHDx7ujVMZtm3dUkkKOiNGuqIeAVVGgVlUBRzq
+          FD1QIAnGEzm9stKPLdErVhIRKpZIQE8NFjwHZR1ydc0RFOEOoByoysRzxqNZTPTGwtJit2mbMtiRvjvqHR0e9t2UajY40zLqcR4T
+          KRzwwqbgz+VEKHzKufNeuOXC3NI/G2fjbJyNs3E2zsbZOBtn42ycjbNxNs7G2TgbZ+OLxtPYUVl5wgNMRaBJwBIgRRKprEksicKU
+          pZE3S/Rmw7Lbi+ef21ysslBW3MPtm58+PhzNRocjUq1bhpRj3CqbDBwvTHjkVZB5kRkmoxmPY52ALyqteJiTCkSQZAlzSSlVRBYz
+          rb20tFxlpNlpqr279x8NtbVu7C+/+e//83/85ovqvfxi8ruf/9f/8j9+9qRh9R4HjbXLLy16u3d3QtY7ONzei1TbFlPMo0l5iDkb
+          HjjLizKXAnYRTOPBVgFr4hSSRFFCpDzwI2VhdXG1ldHWQkfv33uwM9DOLcXByvUf/Kf/8Npz2T39wvjWO//tv//q5sQItw+k5fMX
+          1uTxYBTK/pPdg8MZlcUsyhRdlfIYQ5sY/81IQeJTM+dzF0RJolhphqFQP8iQWExutBbXq0mmGBYd7u/uzuobzdQ4f+17f3b9UvPA
+          WVV27vziL3977zCPH+9mnZWFluL7KZGj/b3RJMizOI6JqkmEV9lkHDgp65vIfPpF/RMmfTFCzWvfsihIRUWVqWyYrUUD7hNk5o6P
+          j5P2uiW3Vi5/7fqFlfTIaI13Pn37xuMDN9h7FDW6NV3OBE0Vo14/hBl4swjILmQ5LGpRUVZELOfcNq+B4YUqvDqB5CxJclwFqphW
+          1aakYsu578yChCSjkb651lhaXHrp5QvnyL7WHT+8+8Hd492j3v09qaGluW7ZJvBLmAnuwA3COARWJZQSgqFzDjA7qegj8xq/ktOB
+          OGnGMRExYSlq9Qr8xRiL3KFDDDrLVs4vnF9rXnju/KayJy9O7m/ffjzY3jl42FMUz5MbVYVKqkxI4vpZ5ALCaRRnpCzVFAow8/qy
+          otCsKPrhYWVkfEGQNFWWtYoOPEgykszcOI8nrtzUWW2tc/65Tnt9ebNz4K2ye7tP9kcPto739pO4P9MsKZNtSyKyDBOJg5gnNtI4
+          Rk4vqqrovKDs6VYr4RYhdUmRsbRKESURPojdEABPMykLSauhdteqay8sNDrtS83HyXlv67g36H2y7TzZD8fHTCUxqVSlXLNg6cUs
+          xWxwjBlhTIaXnCaQzwKfMwLPnIsKQAcMsCqQCMEszpKpK6gsVlt2ZalT39ysNxsLF9KDWn3vybA/frJ1PNwfwxJTKY51SxFE3SRM
+          FBgIpyTFoj5MHZRlfOQU7JMtR54pv+IZFz7KtAg8CMkHv8BC8ay9qld0vaLIWs7EJEg8N5jNggDFWgoPEIFbJVEuq7sy/gQ+ikLG
+          U2VeZP5nflLx90wp2FNUTnABRGBaWYq1MIqsmqZWsQ3YFaqGdQlBPJ16juvP3CCOmJALEnChhJWGmOTJS1SeVhqezhDkJ0icFkQn
+          xXhlfTEvl+PJIpagGId/YAUlVTFs06hWzZolG3JCySwKRtPp2PWm0zDCAgtRoooqKYrI8yWY3UrLWsbPo/IMYf5ZRNI4BDUEohSu
+          lhXFtE2zZlfqhmIKiZTOYnfkOuPZzJlFYQxPkKioAuWAv0RcHkSirKks1+czePxzSBT5HpBUiAfQJIHZEsXQdNu2GpZWkVIxdYPp
+          wJk6IegwkOe6Jssi3IQppqhQfPM6y9NQ8s+XJM65Nj9doImMAbsrQx6nPLMk5CBtoiDKJaNWtS05J/HUmUz8lGq6LIo5MFEYpUTC
+          LFJWLMA8h1TognJDCieJx/JXVqpFJBuKChGXAKYBcl3HIgh/5sdEVjSzolMWDIeR2lpZWmiIjMb9/SePe5HR7Zg0BhvAB/UPl5kq
+          8caOl4iGqYkZiOiEF7JgHQtPvSGCmGwkosRTezGvaIEpYrVyKqgVSyOBM56mRr3RsIjvutPJjKnWwqWLttd7cOvQ2Hz9+pXNup8b
+          zoOtD3571+1cu9A23Pv3jia+YGLVqJk7g35/JtqNmiEEjuOlVDU0UNCBH6a8YoayyPejTFR1/nFQVJeogAN8nAPDWSqbDQdOYnS6
+          rRp1h8MJSH292lzZ6CSD/bs72erLX7qy1klmhtJ/vPXeh4+ytUvLbaW/vTccz3LVrLbadjbp7R+4kt1qWlI0nUx9JmmGLpMk8DyA
+          jUXPJPZnXkRACetSHvkeJs91jqrvBwkSo6IRfzwY+7S+tFDXk+HRwAVzw65Vm92KP+g9OZbXrr2w1rIC1zRmg91bt3b8xnK7aQa9
+          IfBHkElmo9tUwsnR/ihVkCA09lzXT07gzGDCsm4CXjEWvCBNCkJ4uBpGcZEH6lnWK7CiDNcmFIzWQl3L3eOeE1O1Uq1ohilMR5OR
+          X1m7tNHQRNc17Cwc79x7NFFrVtXK/TBygYaJaLXbFo3Gx4NZKhmWBfNOsGoAn18SB6tu5gl8UPJZsQPKP0SFo8fpQ2SgIf6BwjoV
+          dbtRlZk/GkxTrLgwJEEUgqkfRFp3dbkqEn8q2aDxert7o1wDThVBQISzmR9marUBWyqYTGZAC80oofHyqhJ0GCVY7KVwjsUcMvms
+          LPu8KCOlTI3jIGFgKgBpFd22jGqtUq3BNBIiekE4mrgjZ+Y4AQg8AfYHTB00NZepWEqelmMuyz4jU0+VtD+LBxYk4/+5SMWngCYJ
+          AjC+wPBQVQ1xaFZrLV2rMCb7s2g0dAZDlKoh8F0uyKJsqIAJPKFAI0mKvpHfg8YXoiBhbQGvBkdSgDT1w3AWpREjTNJVq1GzW+1a
+          u6laekSp43lHg9Hx0BkOvcDPKAgFUTMVTZe40QzyMInLsu0vwuH3Y4D1BaAYEIMkAW4AVgHTnwm6ZjYadqPbaC6AnmOp4jtB/whM
+          4Mmo74BfQImgSLKpqYZSUqGoG4//rzAoG2loURCPKCARwM6OvDBwozQE/SIbmtWqV9udWqet2WZERWfmHfZHRwNnOJgFPiuJoIKM
+          f4YIT1H4rJeXf5YfSvuUFy6UpfFZnIANifzgg14DyahX6/VW0zBNxkBQ+ePeaDzxwijMqCCbOnoJvB40QcMv5bqdFDrjM0bFidH7
+          eaoUpQy8tAKIKWHxBdjxMe97ABNeseq2rmskFSi4FbPxxGdg6YCqAGtd5HXwWC9R+FXC54hNTvsawtzsOo0EAMYalxDkG0VhJ+Fz
+          wWLIvN6xE5Lm5sXl7oKVpCo73t+/f2vbV2zwCdVo4rizSCAhlv1nZgOQBN00mYaZjBWTvCqQSKA4sCiQy1FDlxhIozBTKlVLzXxn
+          4oLYbXfqauoMx5NQ1kVU3dni5UvXrlrHN9+98TBY/84P33jhle4kq48+uvnbv/3xA23ztS8/3+h9cOPuvQGY3bj0oqqKKVZrpidz
+          4vUzvJQGXRtWUvekrEjk64PNcBk6hYpd1WUag7SPwmlstda/8s3z+dEnb38sPP/dP7j+8sokbHkff/jLf3h/svGNVzrkyVtv74xn
+          gqZXjIrFhoPhJNUsU4JpBnHGq2EzEIogm1G1p1yzy+jSo70sqcAxaAoxAnJYV7IZaHOztbBk+tPpaBrmmrn4+pubunf75/fsV/7w
+          O689L/asysMP3/q7d3ab33y9yQ7e+8cHoC2VSqNWMeODvZ5DKjVLSlBXwo5QeNFXCO67yq0GrgiwawpsDYJqHMu7QIdoFfC0/PHY
+          l+oL663Mc3rDWSrrnVe+eqkSbv30E/OVH/7gy9ek44r96IOf/9VbT1rf+nIz2X//N9vgHWm1bsOQpjtP+oFaa1igRyZuTEE1lMuL
+          iy4kYE8wvvwp/gY7Fes0QXHmqmVXlNgZOanZXltWo1m/P41F1d587Uo92//1h2zzG997/Wp1QJqTT9/7ydsPxVe+tEDGdz96OA1T
+          udJsGHJ4sDfwRKwhBn09i3CG3CrA2lc0ltD3Be2kSqicklwqrBewoKgGHgQNp45HzOZik0az0RgsD9Vav7xisKObD+j6q69fXlfH
+          oj3duf3ex/vSpSt14j65f+CBKavXgE3i/vHYFwzLlBmYKiHoLVUGZg94bS5SHzyw7FTnwdn41x03PFnleaNJfrrr5OmnT//EZoUs
+          pwz7Q56qhqyMyeAn2KZBy9Y4/LD8LZ+rMN6GwuSMt49k2JdC8XqCLhE2GMD3TODtKNhPSNAz5sGY/MTtLf6Gi2hW9p/gHHjXFKPg
+          wVFsX8FfyonBhWnRnSjC8xnvhUE04OZUSvGC4rGsgA0IceAZoxyD8tkl6oRjRE4mRUr6ZCUhESW8LT9x0nnvb9Fek2UlsQWMZPGb
+          sAOnoAufokBO1gCjXfxLYe7oA+G5rkX687uFjHfgZNgUXqJISHFDNjffyoAZN1syTmPs+YEfhKGrhggi7UmWInj0cEGR0bx8DMfv
+          864tEeahOP4vbztlAphCfCYMg1OsiFCAsVyGpbEDKSfZiedeBnnK8F4ZVTqxfEkOVrQkIaAsxahTmvOLsTOECoX5QwHSSUiiDEOW
+          JHwG23l0msfzwN+OwNsAplMMuwqS0PcSgcQRrXQ2Ntc7akpE/3Bn6/6Rm4OGy8BOorHT708iYCqYIvahsihElBjjWpq3cM+txtIz
+          L+xUPGgBrsq5RYUlrmoeeAEYyWAxs+r6hRUDcAHjIh/sZWuv/sH3rl80xnktuP/Bj/7utw/zta4Q59g1He7fvXucSYqJjeg6/Aw8
+          UFQUG1u54YRGQhkAKOPh3GIQMm46gHmUi6itcx+cU5qBe5Uaq5trNovAfBDF2e60deWNb7+62fK8qrh/97e/+OC+21xUEgYGnZKP
+          Hm8fRCJofuwsMdQ84qYKj5WRon29rLIlRXw2x8ZjkpffZuiUy6BFQZMJqR8T0V5caspxgpuP+KO0feGFly8s16PAFHp79z++vT2U
+          bQkemKainDjD/tiPBBW4AK1LiWJQPEmzz8VdTkeA+OC10mgYJhi4B7zA4bUqqqwQTEzwkmyjvbTSrTWqLFby8Rjc6MOBh+YO8Ecq
+          ZFGaBryvm8+DpxeK+AoPx2UnXJyfSr6cbsEtBvIqegiKQjGBgpaUJIMaN+16TddsLclgkn7ogKsI7mqEDkAKrkQGNhZD3Oeb4lQQ
+          9hTwp1HQz/SHFmKHcibAEyByUSwKkRXdNIwKWDBqRQbTIp6B7+64nofGI5AWdhM252VFA/sJlOxZU/yLtcnnvLRyOeZJKfBTVFXh
+          wWqwpcHQoVwQZbwgHSiNLd0YB0h4+JfHrE6Fz/5ZWJ//7sSLyk9qv/EvUQH66xqgopk2+OwyykGgUZZ4Ltj0AWLhY+wgwftZOi/a
+          PvH8hC9G4zNfnsoOFYcSnJS+c5cTOFTRYSEMXVX1Sq1es3WMBBIRNrPvjEdjFzxqHzByMeuVc/+Sb3aBZzyIIHwRIv+U7zrHYy4g
+          +AbBkzBgY9jYlQz/1uvVijKnR+xOxiPHC7BP2Zl6QYIcUTQaFPT4/XjkX+gpfo4WRcPdKVponBZVSytogWviTEaTGcdh6szAQ+E4
+          IJMg4NIjEugpup/2GE+2TBmgzrKyLbyIj/IkJxIBhBTwQgXYQjerdew5oyTN8aSDmeOMRtMZ+MxpOIuoTNIk5xEkEGgJbBh0YrGv
+          rjhRg35RgzgPnycx9paHQZRi56TE+2gUvWqnU7GSzSaBrkdptWF2rqxqtbVLm9EDY8O9/WB3Otm6NxodztRsnFZrehrotXQaxSH4
+          S+AwgGhjGB/HUJbEI/WsbEDPi4Z/Cc+uAdaJsDkjCiOC/R52tWIYpiYIanjo02B0PKm2EmHj6urlr710/rmrr77kPFpp3Hz/01sP
+          PvrlJ49ubjH5eFxfaFaovaKnsgA+kj/qjfzQdROCEk3BxhJJLAL8rFALXF7y4BLf03ECn2qWrlYaraqqmFock9GeH40Hh0HXDqov
+          PXfu+teff+6FK28sP0guDn9z+5NP77zz3s69jweafyh1mzVVXWjAzo1mUeSORm4YzIKMp1uR9HzqPCmWPw3PZwXwKEYNkEuGruh2
+          zVbBm8rCPDh2gbtH00qdSecvrWy+cvn8pfVL5yfOAru9s3Nv59Nbjx/fPSbxMLMt29DqVVB/KSw4HvcRYEwZ1xAkuSKLRf/PKRFZ
+          dOcUkb2i9wcjnuWpJwzk28wFZkpCampqrd1oLXUbTeC5NNHSITD76Lg3GQ9nsR+i/AZrQ6TgfXNBlJQnE+SlfuPjJKtx6vyDotWk
+          tALQgJClYqMJhV6mVNLMilVttFoN3PIqWCkh0GM07PeHk+l0FiTctEGqIvsADePoBLbAE38ih81jmaXCKyZdHI+RFmcYFIcvyBxP
+          oTDMkCAA3bKrjXa7Wa/XLA2gRxx6rzcYO44bxCDsCkOGJyww88KhZ8XMxfmRDGKhledHXjwFXxxBQ58Fz/HkPGPYdrXe6uDkbQOI
+          m8z43Hv9kQOCLkqKVPsJdD73opmoSHpK0lPwhTgtmruSp9CLBZIL0j8L3LLtZ4B7zrPAkxPgsN4xTj0pO5mKRZeLCc0NEh7BLU/7
+          SErYBWiFBycLi4R/pmIO5feRfepj7LEkO6Z0TmDzTVWCPoFdEL0EXcAulnw+bRl7vwqTlLdPw7RrzXa7UeiYnAXT8Wg06PWGE77k
+          uE0LLwDFexIVsFlGnsIuQH+G5nxPzOddHvbBLxa4QwAbVRRErWKCcmuCZAeFD95hBhvZccbD0dT3ZgFaiNyMBkGBbdhFC1eaFoKM
+          LzUHfMJuHMu02G381A/USuhgUH7kjKTIJEcNCsaUmDPR0CWtWrUqGHCjEZV8x5u5U2c8jSIUYwCcC0vwuTD1zatreP3O3KB4Rrnl
+          J3HYebbz5Eexv+BJGVeMAro4mqHIJqpWXTPVmCkMDBuwt9xZlARBAjzG+BoVp/cI5PSxJv+kmXU2zsb/8yiUUMQvUrA1hSLHQnjw
+          GXdzzvPk7CTVXaQ+iuNxuFrBY/hQw/EMWaEWaXl0TumGiPMEXiGMhVKZ0LlrIJSRElo+m56k+dFgxO0tlhgWdUEYOykcQCoUMXmU
+          CVzMi/wZPIokgPwRcsrjE+CLgYDgBUMMzyuETyVVAIEkUcQiF1SaEG5FUSEWKHpCKZeLYKEqeMob+ODwDLWigkupYnkEepUqeNIp
+          HjMBcpvFaZRlHnivGa+C4c5cTvGURSyhEKiicasJ/tR0MC1kEb1SPNJRkBJRIQyP3IsjMK5imBhmAGDyKdYEsQwsSN6oq2KXNZ5v
+          AQ/TVZGFKEP58QVCMO71XVLpLC/WqDfsDX3R7nSbVRM9+tAZ9w6OXWK3u00tOHr8+GgmNZcWako8GYw8eAD2vEeeV0S/eSd3CAb2
+          /JyI6ClszN8WwfDEHTshtVoLLcU7erx9kDQ2rj63po0e3tsZ0s7FKyvNhhwQLR4Onny6dciaG89dbgU7H390pyetXrqwUvEP948m
+          zKjXK1I6c1yM/huaTHj6h6eqZYHhWRgw1XnuPEipblVNMXIGQ09qra4uGcOtWze303Nf+c5XNpXtt976+Ni4/PVvb9bawhHtxv3R
+          pz9+626wfP1731nzbv/sb996bFx++fq1ynh/++GAWM2WLUfY9c9kwzQw3wDULHP4SA38HU/EIJgsCHPFqto68Qa9SawuX1lvKkfv
+          /ebmY3r1D//sGxvkk7/5+/f7jRe+/6cXreX8kb4yOZq8+xdvP0g3vvbH316Y3Pz7v3x739x89c1rZtDbunMciPVuy6KhMxz7GTzX
+          UvNwOpkCDPDFVBIhPYhqgaVA8POImvWGLceT48NRVulevtpVvK133r/nNK//8Q9fXZi995Nf3UqWrv3wu+3u6nC0IjwYPfjfv7g/
+          al3/1rcvp9vv/PVP7oStq29cX1H8R59sH7tya6EDS+/wUw0qVUvJQjCuY0GzgA1Sf4o1FYZtaQIGKAB2DWAnk+OjQWx2Nq6uadGT
+          935zZ6g/9/0//tI56c4v3/mg1zj31T+50Lwq7jWsrb2jH//0/oH64pe/8bp+cPPHf/3+QDv32huXrPR4696BAyzYrsrMG0+8VNQr
+          xWT5gQaWIWeB6/qpCHhoYupzmleqtpL7w94oUJrrl9crycGNd28P5Avf/XdfOm/v/PK3Nx7qq8//4NX6teU9urB9e/Tuj7aexJde
+          /tK3Vkbb7/7Vz7fj5tUvv7QoTh/ffTRMtFqrruJkvYSqhqkKKaadeIoJV3+GWRng7SLxGGcSPyIkGA+nsdJc21jSo/2PP7w/UTe+
+          8UevrNh7b92481Bev/it1+2Nc/1oabQ12fr5rZ1x9/K1Ny+nR7d/8fNPJtry8y+tmWz4ZK/nCVrF1imwdMiLHjCZh6dO5qKsKpjt
+          mx8Nw0+t4afgYMIvBqRSudpebEpRf+vOwVQ6//obzy+pRx/d2jlWVi++fs3qdCd+K9mb7r1/a2egr2y+tKmMtz9675OhXF+7vGIK
+          Xr8/8XN0VIWijpbLXH5SAT8OB8uI+Lk73GXhIVXGjzCkhIdrZWAAS0oGj/YGrn7+6tULrfzw3s6BayxeuLJgNuWJaHnj6ZO7j3tp
+          Y2n9XDXYv3f3wTGptxe7RuZPxiChuM8gzE+Km1dRPY0jnsShMYI5r3vD+A94S8AYUjIFDkjN9sq5RSMcHh8OmNlcbNnAxILkT5ze
+          0ThUWp1GJXcOD4ZeKpu6iiXTYKFGRYmJhKnTwo0gpyrmPhtYK/QeBlpwWcBt5PVVQCVRwhNrgC9cl+8T08CjZUFGuLOYKFhnxE/C
+          gBuxAkvGJYzTbB6jybNTpyWSs3Pk/g3aWDx9gufv0rwwlgRyUnQhsFxKFCGWiEzg/zRNMOqNQXqSizzlBiaYiEcn81wcjyvDHklp
+          4aAIZf5KyOfPFPiJpHAv2h/zpFGGh3HxRBTl6TeeBQADjfLMWs7PNSbctgJgeMA0fse4/USRkfHI4Bxv5SBEfJjALTkxlfEMY/ge
+          D3tDVBlsDiGWUzXR8MhjPCEbvbJ0fgvDehnKlIwosZhhLBrtuAQzh0yBqwAoPD8tZiTwxCTmCaWUHxic85OvRUxB5ZhdTHmxhoCn
+          R+e8MgscbjCiUpHxk/TwPDs8PhhtPZhODGIGD6ZGAwumK4ng/JGMFKf2CZwYIs9qyuVU0ZSkPDVa/CwSdWJRNEOFwtnjliseu12s
+          AHyBmGL4H/OM2UnteFngXJzTOvet0TjEyg4epgzDVATkTHDZG7VqrVqtELAL3clkNB4NRhMwBuBSqmmaiudmYbFnlqEiQVEXF0Wy
+          RZjmmWMzs5MoDa/xRuA8JaBqeA6ogDYlqH0f5FkCakJrdjpLqwvdxe5iPYpMdnQIttruo/3Dw3GSeolpG6Zu1StYJwFWsu+BXwvW
+          UsyjRHReHFYk/coIUREu4MEKhka6rJgWeMZgd4rgwMPd/cOx4zi9mVUVK2ubm9devrR5ZfPq4ijsBJ9ubW3d++jG1t17/dTtiwt1
+          u1pfXrLMCpjPbDaZzqbjkeOjwcplLz/oGCMW8+OB+HEwET9VFZUcHoUMBnPFMKyKxDLmud7x/shxnaOgYYu1jYubL728efHS5vP2
+          odQ5/uTB3Qf3bty6f//RNB1PKh3LsutLLZg/OA2J63q+6zhexHNVZfiFB73KKM0cNh5smhQH22hg7Zl6xdJylkWuP9k7dhx32Jda
+          qrK4eeHKK1c3Ll+4fDEctJR7Ww+2Ht6+sfXw/mEUDpJWA3iivVTVKwqwaTCd+d7UwZxJwvXTPOLFI7LkFM15fSHQHDNQlQqG2cEK
+          yZkf+IP+1PVmg6hqUGtpZfXixZXV1eUNcyDWR9v7T/b27j3c2zv0mDvT67puWE08BxiWFMtycMHDp8cglVE5enq9yxOx+Tl/mHkz
+          dFVRdYVkeRpEwXji+6Hn5BWFWp1Od3W53e10Fomj6YPD/lH/6MlhvzdO2Cw2THAFzKoBOpzgodlASgxrlxHeZ47zJmd1M//y1eHJ
+          IuEZnSDqaII6jtc0zOs5CjdfFGWQ5zo/aZ2nLcEe44lljIrH6Kx6wEceHsKNDSwJ8kOWYvCPFEEHgsncsiwD81VFQPNp3hoDCfws
+          MZ6xwXxt0W1RHppFMDFVtVXCotl4PA1Fq7N67vxaU8m8w53txwejUFCrNauipLMp7KMw4dpEJGUaZG5gF4dcZsUhl+WBl4URjnPh
+          kHBv8sO6MJ2PKgijz7zSDp6eR97U9ZlsNTvdhbpC0snRUW/ghEVXAHfRZkEmYciZsFK60qd9AehmYJknyJ757yAmC/cDc0MIG5sb
+          kvJqBpsrBH/YKvzQmR/nql2zrKoO8wJT2xlNQqIYlqWCZzqegHuogbsssoifYAnTyDGEy4TCep6fDgeeDPryeCimVtSWF7+jjw8Y
+          ZVjZITHPmc4iudbugGvsD46HbqI0lhZa3ZbEaNw76h/sDSMZAw4Gc44PjkaJalVrFcoL6fHsTzHj4ZDChUt814XfUeSJqeeAf0t1
+          u1pRMn864b/bhoguXyJhPjBzjvsjT+6e21hvic7j+4+OPWXpyuXzFy+YjAbbWw+3Pn3ia51zl8438uHO/Yd7vl5vdWoUHFZwNyzb
+          kOLpYDBNlGqraYnhuNefpmqtjYcsYgU4P+Wvgqc+DmdMqzXrBizcBOsmwZHwh8OxK7TWN84vqLPHd+4+Gead51+6+vLLnVzwbr9/
+          6+OPdkJr+eLVi618sPNge9/Xa7V6JZvxuv9mwyCz3sGRk5ntpa5N3GOM81gdIFI62ts99pX26mpb9Q8fPe7F5uL59bYa9vcOp5lq
+          1yvJeDQcZt2LV6+dr7hb7/7md9vB0pvf/4M/+/MrIun/5H/+6Mc/vZ0sPv/6V19eYPu3b2098q1mvW5Ew5GXGd21JTsfPb633WfV
+          1QvrDWG8u7M3EerLa109Hh4cjBKjs7JUp+7Bo70Rs5bOrTYkv79/PMtVq6bHzmQ8od3zly4ta87dD27c2UuXv/T1N7//3VUhP/7V
+          j95++9cPWffSS69dbaWHoAf3wkq9WtMjPJRRay52wNHbf7Q7yqzFteUacQ6eHE5JdWG5bST9J4+PA23h3HpHme0/3D6OKssXNrpa
+          2N/dnzDVblhsNBgO086lay9sVr17v3nnxgO3/eXvf/eHf/6yQma/+V8/+uk/fDCpXXztzS+dVwZbH39yb6g2G81a7oymkVRfXm5I
+          s/0HDw8CfXFjY0HzDnYeAVkX1lfqgnu0d+TS2tJq10yGuzzCtrq+UGHO0eEoloyqTd3xGFs5Ll650GQHN9//+MFIf+5rX/vGH71u
+          5cmdH/3sH9+6MTDWnn/1lXPa9BH264q1ql0h7sRLRBv2vhz2nzw59uXG0nJbi0eH8Fi13m7BFb3Dvi/VF5easLa7u/1I66yvd/Rk
+          fLA/BCFlV6XQD9zYWlxZX7bY8Z1PH+469otvvvGdP3lJIf77f/2rd9+57VeXzl++UM+dg72DXoDdEmIIe4ZojYW2JQb9/YNBINrt
+          dk1NMQsMuwZkUxYWRdm2peb+ZDgJBAMQsmjkDmEvCLJRUVjC4lSx642qKnhgP04D88Lzm9fe2AAB+fDdT+9/+nCmGmABaFmE4iTG
+          KLEQgdhhtILp0dwbjyYg/ky7oglFrTIIi/KY3BxPycV2KhCBTMJaCjkDcTlDl1+Tc0zHUzCaTDH1hz2fKvbq5oJZsTJPNGLHd3a3
+          j72EWs2KmEc+tklRFP1xKqARJ+bzZGapj4pM67x6riwMysuCs3mljVD04qJZBHKV18px4x6DAXLFNkBK46nNIC5BckRZUaXGa7iy
+          wlZ6Wk5xqoqG/L42t7NxNv7/RDB42ocXQJUe7umau6LiLc9mDGx0RrBrszgOVSxKfHgSHL6J8W1JKe+G5D8ESoT5KftC8XIeKpR5
+          o5Ln55+LmEYh8+wR/1GGPNDPxlhAUeWKG1Dgf9ICOR7qKAcmqih/1xU/oB6DfZg+ynlyiW9h/iQqlE8qIyll7rnASihTTiLhP/Bx
+          hJd3UA6I8BJMIpaxmbImmBTN5LSIEhRzznihMg8t8G77OdCSuEQoYwoYkeQvvSpJwmM0+Kw8L5vjCxIVdT+YcSuzdAU0HrU4XSVJ
+          5t8KZfHWPIJ0EpaaD1om+4RnPinncJIeP3kmPWlaF8gJzPIzrHnOipcCYHmyGMt88fB1BRkvRcQ3VzExzfGdZ3hkPk4OKSQyIaUZ
+          5ZXjTOSF3vgZlsHjG6tSKeOhrZzlWNSeYc4fHoLxI4IRIF50Q5mMFd94gD6mDbE2Hd+6IPEXMTDC4zsMS8tpiu8BwNLzlL/0AF9/
+          gNGpDK5DDABXEVBGEuOb1QiiJsUKHtMPfycSOOL8ZQTFmx0IYigwHlLK8T1vPL7FFx9/AQwo4oi3iQz/QbQSfAVWQjEARWOKb49I
+          qBCrkYiVBbw4Hx4p8nLxrEyuJngaf6EZsOA7o/jyrjTDV3oJnCqAOtaT89J7yjIppfwrXnWfYwAwxTnzsn9eJ854ULCoyudQODb4
+          KoiUSJGKtIBVxOvxhRe4uDCtrOBQjiO+Pwzfk4HhuXJq8DGT8G0NpThhUiJhX5qc8ldV4HJlfFNwODlHB98gwV/AkeGLDQraARH4
+          mzOQDRJ8U1zGhUGxePg2Dd7IAAiJuEwiAsHoH+cl/BAoziGXOHOKEN4Ogd8jLgnwkMT7GBI55m+v4JhkOfZD4KvveKlGxtsRBL5g
+          +D67rOhXAOxEeBC+QwKXCV/SgTFYTgp8F4hQkogXi/BXi2RFlwGfIheEiRrJ4MXha+2SomcD7+Ov7cDQI1zHo4p88fnd/C0iOd4B
+          jCjwtg28nr9UgrdPiIkME+YURyrjdIrbi7hxnor8hSKJWNCZx44RQXxxiIDAkY8o52GewxFSGd/hIBQvNEFm55Tk/SAlX/E2DN4k
+          UrSvcHrnJ0xSNJfgFbg/cIaJkgA34FvkMr4ClK8rX0u+/NhSIlBWoo1kzjl349svYJVxDoVA4e0eRYj76dtYgN/zE/HBKZ/xlUU4
+          NCuaO4SsxBSkBG4pbGOR+Ss1UgnpU6LB1wDkVSxx8cP4ChUtG4i0UFwzj3Lg6z+K7hOBs2aOsyuEV0mzs36vs3E2zsbZOBtn42yc
+          jbNxNs7G2TgbZ+NsnI2z8W9y/B9aiY91
+          """))
+          s=[str(x if x<128 else x-256) for x in b]
+          Path('trial/include/voice.h').write_text('#pragma once\n#include <stdint.h>\nstatic const int8_t voicePcm[] = {\n'+',\n'.join(','.join(s[i:i+32]) for i in range(0,len(s),32))+'\n};\n')
+          PYVOICE
+      - name: Compile and record complete log
+        shell: bash
+        run: |
+          set -o pipefail
+          pio run -d trial -e partybox_ai_trial 2>&1 | tee build-log.txt
+      - name: Validate app image and original OTA size (NOT for installation)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib,struct
+          p=Path('trial/.pio/build/partybox_ai_trial/firmware.bin')
+          b=p.read_bytes()
+          assert b[0]==0xe9 and struct.unpack_from('<H',b,12)[0]==0, 'Not a classic ESP32 application'
+          assert len(b)<=0x180000, 'Exceeds original OTA slot'
+          assert b'INFINITY' in b and b'Return not armed' in b, 'Missing required trial markers'
+          out=Path('trial-report');out.mkdir(exist_ok=True)
+          name='PARTYBOX_AI_TRIAL01_DO_NOT_FLASH.bin'
+          (out/name).write_bytes(b)
+          (out/'REPORT.txt').write_text(f'BUILD ONLY - DO NOT FLASH\nBytes: {len(b)}\nOTA limit: {0x180000}\nRemaining: {0x180000-len(b)}\nSHA256: {hashlib.sha256(b).hexdigest()}\nStandalone firmware does not include WLED OTA metadata. No partition/bootloader images provided.\n')
+          print((out/'REPORT.txt').read_text())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PARTYBOX-AI-TRIAL01-BUILD-LOG
+          path: build-log.txt
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: PARTYBOX-AI-TRIAL01-BUILD-ONLY
+          path: trial-report/
+          if-no-files-found: error
