@@ -1,0 +1,139 @@
+name: PARTYBOX ULTRA - Bluetooth LITE Diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pyyaml
+      - name: Apply previous source patches
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml, subprocess
+          old = yaml.safe_load(Path('.github/workflows/partybox-ultra-bt.yml').read_text())
+          steps = old['jobs']['build']['steps']
+          for name in ('Integrate CLUB DJ PRO and driver compatibility', 'Add optional Bluetooth audio test and local web controls'):
+              step = next(s for s in steps if s.get('name') == name)
+              subprocess.run(['bash', '-e', '-c', step['run']], check=True)
+          PY
+      - name: Keep only club, original playlist and basic effect registrations
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          fx=Path('wled00/FX.cpp')
+          fcn=Path('wled00/FX_fcn.cpp').read_text()
+          ids=Path('wled00/FX.h').read_text()
+          table=re.search(r'pdjEntries\[42\]\s*=\s*\{(.*?)\n\};', fcn, re.S)
+          assert table, 'Missing original CLUB DJ PRO X table'
+          club={int(i) for i in re.findall(r'^\s*\{\d+,(\d+),',table.group(1),re.M)}
+          assert len(club)==42, 'Expected all 42 native club effects'
+          # All unique effect IDs in the original WLED_20261202_presets.json.
+          original={132,133,134,135,136,141,143,144,145,148,155,156,157,158,185,212,214}
+          # Static, Breath, Color Wipe, Rainbow, Rainbow Cycle, Palette.
+          keep=club|original|{0,2,3,8,9,65,222}
+          names={k:int(v) for k,v in re.findall(r'^#define\s+(FX_MODE_\w+)\s+(\d+)\b',ids,re.M)}
+          src=fx.read_text()
+          anchor='void WS2812FX::setupEffectData() {'
+          assert src.count(anchor)==1
+          head,tail=src.split(anchor,1)
+          seen={0}; removed=[]
+          def filter_registration(m):
+              token=m.group(1)
+              i=int(token) if token.isdigit() else names[token]
+              if i in keep:
+                  seen.add(i)
+                  return m.group(0)
+              removed.append(i)
+              return '  // PARTYBOX LITE: unused registration omitted (ID %d)' % i
+          tail=re.sub(r'^\s*addEffect\(\s*(FX_MODE_\w+|\d+)\s*,[^\n]*$',filter_registration,tail,flags=re.M)
+          assert seen==keep, 'Missing required registrations: '+str(sorted(keep-seen))
+          # Preserve numbering: setupEffectData preallocates reserved slots.
+          assert '_mode.push_back(&mode_static)' in tail and '_data_RESERVED' in tail
+          assert re.search(r'^#define MODE_COUNT\s+223\b',ids,re.M)
+          fx.write_text(head+anchor+tail)
+          print('Native club IDs:',sorted(club))
+          print('Retained effect IDs:',sorted(keep),'count=',len(keep))
+          print('Omitted registration count:',len(removed))
+          PYCODE
+      - name: Select Bluetooth-capable Espressif core and trim optional features
+        run: |
+          cat > platformio_override.ini <<'INI'
+          [env:esp32dev_V4]
+          platform = espressif32@6.13.0
+          platform_packages =
+          lib_ignore = ${esp32_idf_V4.lib_ignore}
+            esp_dmx
+            wled-espnow
+            IRremoteESP8266
+            AsyncMqttClient
+            AnimatedGIF
+            GifDecoder
+          build_unflags = ${esp32_idf_V4.build_unflags}
+            -D WLED_ENABLE_DMX_INPUT
+            -D WLED_ENABLE_GIF
+          build_flags = ${common.build_flags} ${esp32_idf_V4.build_flags} -D WLED_RELEASE_NAME=\"ESP32_V4\"
+            -DARDUINO_USB_CDC_ON_BOOT=0
+            -D WLED_DISABLE_2D
+            -D WLED_DISABLE_PARTICLESYSTEM2D
+            -D WLED_DISABLE_IMPROV_WIFISCAN
+            -D WLED_DISABLE_PIXELFORGE
+            -D WLED_DISABLE_ALEXA
+            -D WLED_DISABLE_HUESYNC
+            -D WLED_DISABLE_MQTT
+            -D WLED_DISABLE_INFRARED
+            -D WLED_DISABLE_ESPNOW
+            -D WLED_DISABLE_LOXONE
+            -D WLED_DISABLE_ADALIGHT
+          INI
+          pio run -e esp32dev_V4 -t envdump > build-environment.txt
+      - name: Build with Classic Bluetooth
+        run: |
+          set -o pipefail
+          pio run -e esp32dev_V4 2>&1 | tee partybox-build.log
+      - name: Summarize build diagnostics
+        if: always()
+        run: |
+          if [ -f partybox-build.log ]; then
+            { echo '### Compiler diagnostics'; echo '```text'; grep -Ei 'fatal error:|error:|undefined reference|overflowed|too large|No symbols from|RAM:|Flash:' partybox-build.log | tail -50 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PARTYBOX-BUILD-LOG
+          path: |
+            partybox-build.log
+            build-environment.txt
+          if-no-files-found: ignore
+      - name: Check original OTA capacity and package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          b=Path('.pio/build/esp32dev_V4/firmware.bin').read_bytes()
+          assert b and b[0]==0xe9, 'Not an ESP app image'
+          assert len(b)<=0x180000, 'WLED + Bluetooth too large for original OTA slot; do not repartition'
+          assert b'CLUB DJ PRO X' in b and b'/partybox-audio/status' in b, 'Required features missing'
+          out=Path('music_output');out.mkdir(exist_ok=True)
+          name='WLED_PARTYBOX_ULTRA_BT_LITE_TEST.bin'
+          (out/name).write_bytes(b)
+          (out/'SHA256.txt').write_text(hashlib.sha256(b).hexdigest()+'  '+name+'\n')
+          print('OTA candidate bytes:',len(b))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PARTYBOX-ULTRA-BT-LITE-TEST
+          path: music_output/
+          if-no-files-found: error
