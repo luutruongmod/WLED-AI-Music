@@ -1,0 +1,70 @@
+name: Music Director ESP32 - Compatibility Build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32dev_V4, esp32dev]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pyyaml
+      - name: Insert effect and fix RMT compatibility
+        run: |
+          python3 - <<'PY'
+          import yaml, subprocess
+          from pathlib import Path
+          old = yaml.safe_load(Path('.github/workflows/music-director.yml').read_text())
+          steps = old['jobs']['build']['steps']
+          step = next(s for s in steps if s.get('name') == 'Insert Music Director effect')
+          subprocess.run(['bash', '-e', '-c', step['run']], check=True)
+          p = Path('wled00/src/WLEDpixelBus/RmtHiDriver.cpp')
+          s = p.read_text()
+          a = '#define RMTMEM_WORD(chan, idx) RMTMEM.chan[chan].data32[idx]'
+          b = '#define RMTMEM_WORD(ch, idx) RMTMEM.chan[ch].data32[idx]'
+          assert s.count(a) + s.count(b) == 2, 'Unexpected RMT source'
+          p.write_text(s.replace(a, b))
+          p = Path('wled00/src/WLEDpixelBus/WLEDpixelBus_RMT.cpp')
+          s = p.read_text()
+          a = '  gpio_func_sel((gpio_num_t)_pin, PIN_FUNC_GPIO);'
+          assert s.count(a) == 1, 'Unexpected GPIO source'
+          p.write_text(s.replace(a, '#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5,0,0)\n'+a+'\n#endif'))
+          print('Effect and compatibility patches applied')
+          PY
+      - name: Build firmware
+        run: pio run -e "$TARGET"
+      - name: Check application and package
+        run: |
+          python3 - <<'PY'
+          import os, hashlib
+          from pathlib import Path
+          target = os.environ['TARGET']
+          src = Path('.pio/build') / target / 'firmware.bin'
+          data = src.read_bytes()
+          assert data and data[0] == 0xe9, 'Invalid ESP image'
+          assert len(data) <= 0x180000, 'Image exceeds 4MB layout OTA slot'
+          out = Path('music_output'); out.mkdir(exist_ok=True)
+          name = 'WLED_Music_Director_' + target + '_TEST.bin'
+          (out / name).write_bytes(data)
+          (out / 'SHA256.txt').write_text(hashlib.sha256(data).hexdigest() + '  ' + name + '\n')
+          print('OTA candidate:', target, len(data), 'bytes')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Music-Director-${{ matrix.target }}-TEST
+          path: music_output/
+          if-no-files-found: error
