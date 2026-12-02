@@ -1,0 +1,74 @@
+name: PARTYBOX ULTRA - Bluetooth Espressif compatibility
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pyyaml
+      - name: Apply previous source patches
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml, subprocess
+          old = yaml.safe_load(Path('.github/workflows/partybox-ultra-bt.yml').read_text())
+          steps = old['jobs']['build']['steps']
+          for name in ('Integrate CLUB DJ PRO and driver compatibility', 'Add optional Bluetooth audio test and local web controls'):
+              step = next(s for s in steps if s.get('name') == name)
+              subprocess.run(['bash', '-e', '-c', step['run']], check=True)
+          PY
+      - name: Select Bluetooth-capable Espressif core and trim optional features
+        run: |
+          cat > platformio_override.ini <<'INI'
+          [env:esp32dev_V4]
+          platform = espressif32@6.13.0
+          platform_packages =
+          build_unflags = ${esp32_idf_V4.build_unflags}
+            -D WLED_ENABLE_DMX_INPUT
+            -D WLED_ENABLE_GIF
+          build_flags = ${common.build_flags} ${esp32_idf_V4.build_flags} -D WLED_RELEASE_NAME=\"ESP32_V4\"
+            -DARDUINO_USB_CDC_ON_BOOT=0
+            -D WLED_DISABLE_2D
+            -D WLED_DISABLE_PIXELFORGE
+            -D WLED_DISABLE_ALEXA
+            -D WLED_DISABLE_HUESYNC
+            -D WLED_DISABLE_MQTT
+            -D WLED_DISABLE_INFRARED
+            -D WLED_DISABLE_ESPNOW
+            -D WLED_DISABLE_LOXONE
+            -D WLED_DISABLE_ADALIGHT
+          INI
+          pio run -e esp32dev_V4 -t envdump > build-environment.txt
+      - name: Build with Classic Bluetooth
+        run: pio run -e esp32dev_V4
+      - name: Check original OTA capacity and package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          b=Path('.pio/build/esp32dev_V4/firmware.bin').read_bytes()
+          assert b and b[0]==0xe9, 'Not an ESP app image'
+          assert len(b)<=0x180000, 'WLED + Bluetooth too large for original OTA slot; do not repartition'
+          assert b'CLUB DJ PRO X' in b and b'/partybox-audio/status' in b, 'Required features missing'
+          out=Path('music_output');out.mkdir(exist_ok=True)
+          name='WLED_PARTYBOX_ULTRA_BT_FIX_TEST.bin'
+          (out/name).write_bytes(b)
+          (out/'SHA256.txt').write_text(hashlib.sha256(b).hexdigest()+'  '+name+'\n')
+          print('OTA candidate bytes:',len(b))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PARTYBOX-ULTRA-BT-FIX-TEST
+          path: music_output/
+          if-no-files-found: error
