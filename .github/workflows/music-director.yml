@@ -68,6 +68,7 @@ jobs:
             float drive=s.fast+0.18f*s.activity;
             uint8_t want=quiet?0:(drive>(s.scene==3?0.30f:0.38f)?3:(drive>(s.scene>=2?0.12f:0.17f)?2:1));
             if(want!=s.pending){s.pending=want;s.votes=0;}
+            // votes count time rather than frames; normal changes need ~0.7 s of evidence.
             if(s.votes<1000) s.votes=uint16_t(mdClamp(s.votes+dt,0,1000));
             if(want!=s.scene && (quiet || (s.votes>=700 && (s.scene==0 || now-s.changed>1400)))) {
               s.scene=want;s.style=0;s.beats=0;s.changed=now;s.votes=0;
