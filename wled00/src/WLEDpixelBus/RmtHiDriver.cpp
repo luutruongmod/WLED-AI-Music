@@ -77,12 +77,12 @@ static inline uint32_t rmt_ll_tx_get_channel_status(rmt_dev_t *dev, uint32_t cha
 
 #elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 0, 0)
 #include "hal/rmt_ll.h"
-#define RMTMEM_WORD(chan, idx) RMTMEM.chan[chan].data32[idx]
+#define RMTMEM_WORD(ch, idx) RMTMEM.chan[ch].data32[idx]
 #else
 /* Shims for older ESP-IDF v3; we can safely assume original ESP32 */
 #include "soc/rmt_struct.h"
 
-#define RMTMEM_WORD(chan, idx) RMTMEM.chan[chan].data32[idx]
+#define RMTMEM_WORD(ch, idx) RMTMEM.chan[ch].data32[idx]
 
 // Selected RMT API functions borrowed from ESP-IDF v4.4.8
 // components/hal/esp32/include/hal/rmt_ll.h
