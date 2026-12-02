@@ -1,0 +1,496 @@
+name: PARTYBOX AI - TRIAL 05 Xiaozhi dependency size probe (NO BIN)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: espressif/idf:v4.4.8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Create ESP-IDF size probe
+        run: |
+          mkdir -p trial/main
+          cat > trial/CMakeLists.txt <<'PB_EOF'
+          cmake_minimum_required(VERSION 3.16)
+          include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+          project(partybox_size_probe)
+          set(OPUS_FIXED_POINT ON CACHE BOOL "Fixed point Opus" FORCE)
+          set(OPUS_BUILD_TESTING OFF CACHE BOOL "No tests" FORCE)
+          set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "No CLI" FORCE)
+          set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "No pkg config" FORCE)
+          set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "No install config" FORCE)
+          add_subdirectory(opus opus-build EXCLUDE_FROM_ALL)
+          target_compile_options(opus PRIVATE -Os -ffunction-sections -fdata-sections)
+          PB_EOF
+          cat > trial/main/CMakeLists.txt <<'PB_EOF'
+          idf_component_register(SRCS "main.cpp" INCLUDE_DIRS "." REQUIRES bt esp_wifi esp_netif esp_event esp_http_server lwip mbedtls app_update esp_timer nvs_flash esp_websocket_client json driver)
+          target_link_libraries(${COMPONENT_LIB} PRIVATE opus)
+          PB_EOF
+          cat > trial/original.csv <<'PB_EOF'
+          # Name, Type, SubType, Offset, Size, Flags
+          nvs,data,nvs,0x9000,0x5000,
+          otadata,data,ota,0xe000,0x2000,
+          app0,app,ota_0,0x10000,0x180000,
+          app1,app,ota_1,0x190000,0x180000,
+          spiffs,data,spiffs,0x310000,0xF0000,
+          PB_EOF
+          cat > trial/sdkconfig.defaults <<'PB_EOF'
+          CONFIG_IDF_TARGET="esp32"
+          CONFIG_PARTITION_TABLE_CUSTOM=y
+          CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="original.csv"
+          CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+          CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+          CONFIG_BT_ENABLED=y
+          CONFIG_BT_BLUEDROID_ENABLED=y
+          CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+          CONFIG_BT_CLASSIC_ENABLED=y
+          CONFIG_BT_A2DP_ENABLE=y
+          CONFIG_BT_SSP_ENABLED=y
+          # CONFIG_BT_BLE_ENABLED is not set
+          # CONFIG_BT_SPP_ENABLED is not set
+          # CONFIG_BT_HFP_ENABLE is not set
+          # CONFIG_BT_HID_ENABLED is not set
+          CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+          CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
+          CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+          PB_EOF
+          cat > trial/main/main.cpp <<'PB_EOF'
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <esp_system.h>
+          #include <esp_partition.h>
+          #include <nvs_flash.h>
+          #include <nvs.h>
+          #include <esp_wifi.h>
+          #include <esp_netif.h>
+          #include <esp_event.h>
+          #include <esp_http_server.h>
+          #include <lwip/sockets.h>
+          #include <mbedtls/base64.h>
+          #include <esp_ota_ops.h>
+          #include <esp_timer.h>
+          #include <sdkconfig.h>
+          #if !defined(CONFIG_BT_ENABLED) || !(defined(CONFIG_BT_BLUEDROID_ENABLED) || defined(CONFIG_BLUEDROID_ENABLED))
+          #error "PARTYBOX: this framework does not include Classic Bluetooth/Bluedroid"
+          #endif
+          #include <esp_bt.h>
+          #include <esp_bt_main.h>
+          #include <esp_bt_device.h>
+          #include <esp_gap_bt_api.h>
+          #include <esp_a2dp_api.h>
+          #include <esp_heap_caps.h>
+          #include <esp_websocket_client.h>
+          #include <esp_crt_bundle.h>
+          #include <cJSON.h>
+          #include <driver/adc.h>
+          #include <driver/rmt.h>
+          #include <opus.h>
+          #include <atomic>
+          #include <cstring>
+
+          // Compile-size probe only. Not a WLED replacement; do not install.
+          static uint32_t millis(){return static_cast<uint32_t>(esp_timer_get_time()/1000);}
+          static void delay(uint32_t ms){TickType_t ticks=pdMS_TO_TICKS(ms);vTaskDelay(ticks?ticks:1);}
+          namespace PB {
+          enum Phase { Off, Starting, Idle, Scan, Connecting, Linked, Checking, Playing, Suspending, Fault, NotFound, LowHeap };
+          enum Action { None, Find, Tone, Stop, Disconnect };
+          static std::atomic<int> phase{Off}, action{None}, err{0};
+          static std::atomic<bool> initialized{false}, found{false}, toneOn{false};
+          static std::atomic<uint32_t> remaining{0}, started{0};
+          static esp_bd_addr_t peer{};
+          static uint32_t osc=0;
+          static constexpr uint32_t totalFrames() { return 110250; }
+          static bool samePeer(const uint8_t *bda) { return found.load() && memcmp(peer,bda,6)==0; }
+          static void failure(esp_err_t e) { toneOn=false; err=(int)e; phase=Fault; }
+          static bool ok(esp_err_t e) { if(e==ESP_OK)return true; failure(e);return false; }
+          static void state(int p) { started=millis(); phase=p; }
+          static bool nameMatches(const uint8_t *p, size_t n) {
+            static const char target[]="INFINITY";
+            while(n && p[n-1]==0)--n;
+            return n==sizeof(target)-1 && memcmp(p,target,n)==0;
+          }
+          static void gap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_BT_GAP_DISC_RES_EVT: {
+                if(phase!=Scan || found.load())break;
+                bool match=false;
+                for(int i=0;i<p->disc_res.num_prop;i++) {
+                  const auto &v=p->disc_res.prop[i];
+                  if(!v.val || v.len<=0)continue;
+                  if(v.type==ESP_BT_GAP_DEV_PROP_BDNAME) match |= nameMatches((const uint8_t*)v.val,v.len);
+                  if(v.type==ESP_BT_GAP_DEV_PROP_EIR && v.len>=240) {
+                    uint8_t n=0;
+                    uint8_t *s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME,&n);
+                    if(!s) s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME,&n);
+                    if(s)match |= nameMatches(s,n);
+                  }
+                }
+                if(match) {memcpy(peer,p->disc_res.bda,6);found=true;esp_bt_gap_cancel_discovery();}
+                break;
+              }
+              case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+                if(p->disc_st_chg.state==ESP_BT_GAP_DISCOVERY_STOPPED && phase==Scan) {
+                  if(!found.load())state(NotFound);
+                  else {state(Connecting);ok(esp_a2d_source_connect(peer));}
+                }
+                break;
+              case ESP_BT_GAP_PIN_REQ_EVT: {
+                esp_bt_pin_code_t code={ '0','0','0','0' };
+                bool accept=samePeer(p->pin_req.bda) && !p->pin_req.min_16_digit;
+                esp_bt_gap_pin_reply(p->pin_req.bda,accept,accept?4:0,code);break;
+              }
+              case ESP_BT_GAP_CFM_REQ_EVT:
+                esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda,samePeer(p->cfm_req.bda));break;
+              default:break;
+            }
+          }
+          static int32_t audio(uint8_t *data,int32_t len) {
+            if(!data || len<=0)return 0;
+            memset(data,0,len);
+            if(!toneOn.load())return len;
+            uint32_t rem=remaining.load();
+            // Quiet 440 Hz triangle wave, stereo, ~2.5 seconds; fade at both ends.
+            for(int32_t i=0;i+3<len && rem && toneOn.load();i+=4,--rem) {
+              osc+=440; if(osc>=44100)osc-=44100;
+              int32_t v=osc<22050?(int32_t)osc*2:88200-(int32_t)osc*2;
+              int32_t sample=(v-22050)*1200/22050;
+              const uint32_t total=totalFrames(), fade=2205;
+              uint32_t edge=rem<total-rem?rem:total-rem;
+              if(edge<fade) sample=sample*(int32_t)edge/(int32_t)fade;
+              uint16_t u=(uint16_t)(int16_t)sample;
+              data[i]=data[i+2]=u&255;data[i+1]=data[i+3]=u>>8;
+            }
+            remaining=rem;
+            if(!rem)toneOn=false;
+            return len;
+          }
+          static void a2dp(esp_a2d_cb_event_t event,esp_a2d_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_A2D_CONNECTION_STATE_EVT:
+                if(!samePeer(p->conn_stat.remote_bda))break;
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_CONNECTED)state(Linked);
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_DISCONNECTED){toneOn=false;remaining=0;state(Idle);}
+                break;
+              case ESP_A2D_MEDIA_CTRL_ACK_EVT:
+                if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY && phase==Checking) {
+                  if(p->media_ctrl_stat.status==ESP_A2D_MEDIA_CTRL_ACK_SUCCESS){remaining=totalFrames();toneOn=true;state(Playing);if(!ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START)))toneOn=false;}
+                  else {err=-3;state(Linked);}
+                } else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_START && p->media_ctrl_stat.status!=ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {toneOn=false;err=-4;state(Linked);}
+                else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_SUSPEND && phase==Suspending){if(p->media_ctrl_stat.status!=ESP_A2D_MEDIA_CTRL_ACK_SUCCESS)err=-5;state(Linked);}
+                break;
+              default:break;
+            }
+          }
+          static void scan() {
+            if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<28000){state(LowHeap);err=-2;return;}
+            found=false;err=0;state(Scan);ok(esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,8,0));
+          }
+          static void initTask(void*) {
+            do {
+              if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<90000 || heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<32000){err=-2;state(LowHeap);break;}
+              if(esp_bt_controller_get_status()!=ESP_BT_CONTROLLER_STATUS_IDLE){failure(ESP_ERR_INVALID_STATE);break;}
+              // No BLE used by this trial build. Free BLE controller memory until reboot.
+              (void)esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+              esp_bt_controller_config_t cfg=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+              cfg.mode=ESP_BT_MODE_CLASSIC_BT;
+              if(!ok(esp_bt_controller_init(&cfg)))break;
+              if(!ok(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT)))break;
+              if(!ok(esp_bluedroid_init()))break;
+              if(!ok(esp_bluedroid_enable()))break;
+              if(!ok(esp_bt_dev_set_device_name("PARTYBOX ULTRA")))break;
+              if(!ok(esp_bt_gap_register_callback(gap)))break;
+              if(!ok(esp_a2d_register_callback(a2dp)))break;
+              if(!ok(esp_a2d_source_register_data_callback(audio)))break;
+              if(!ok(esp_a2d_source_init()))break;
+              initialized=true;
+              // Give the BT task time to finish asynchronous profile setup before discovery.
+              vTaskDelay(pdMS_TO_TICKS(700));scan();
+            } while(false);
+            vTaskDelete(nullptr);
+          }
+          static const char* stateText(int p){switch(p){case Off:return "off";case Starting:return "starting";case Idle:return "idle";case Scan:return "scanning";case Connecting:return "connecting";case Linked:return "connected";case Checking:return "checking";case Playing:return "testing";case Suspending:return "stopping";case Fault:return "error";case NotFound:return "not_found";case LowHeap:return "low_heap";default:return "unknown";}}
+
+          } // namespace PB
+          static httpd_handle_t web=nullptr;
+          static esp_netif_t *station=nullptr;
+          static bool restoreArmed=false;
+          static char settingsPin[5]{};
+          static const uint32_t trialMs=180000;
+          static uint32_t trialStart=0;
+          static esp_timer_handle_t trialTimer=nullptr;
+          static void returnToWled(void*) { esp_restart(); }
+          // Select the previous, validated application BEFORE Wi-Fi or Bluetooth.
+          // This is a proposed trial mechanism, not a guarantee of hardware recovery.
+          static bool armReturn() {
+            const esp_partition_t *running=esp_ota_get_running_partition();
+            const esp_partition_t *other=esp_ota_get_next_update_partition(nullptr);
+            if(!running || !other || running->size!=0x180000 || other->size!=0x180000 ||
+               !((running->address==0x10000 && other->address==0x190000)||(running->address==0x190000 && other->address==0x10000))) return false;
+            esp_app_desc_t desc{};
+            if(esp_ota_get_partition_description(other,&desc)!=ESP_OK) return false;
+            // Refuse to run Bluetooth unless the alternate app is identifiable as WLED.
+            uint8_t head[1024];
+            if(esp_partition_read(other,0,head,sizeof(head))!=ESP_OK) return false;
+            bool marker=false;
+            for(size_t i=256;i+4<=sizeof(head);++i) if(head[i]==0x53 && head[i+1]==0x54 && head[i+2]==0x53 && head[i+3]==0x57){marker=true;break;}
+            if(!marker) return false;
+            if(esp_ota_set_boot_partition(other)!=ESP_OK) return false;
+            const esp_partition_t* boot=esp_ota_get_boot_partition();
+            if(!boot || boot->address!=other->address) return false;
+            esp_timer_create_args_t args{}; args.callback=returnToWled; args.name="return_wled";
+            if(esp_timer_create(&args,&trialTimer)!=ESP_OK || esp_timer_start_once(trialTimer,180000000ULL)!=ESP_OK){esp_restart();return false;}
+            trialStart=millis();return true;
+          }
+          static bool loadWifi() {
+            // Probe deliberately does not mount WLED storage or read actual WLED credentials.
+            // Read a synthetic, separate test namespace only; there is no writer in this project.
+            char ssid[33]{}, pass[65]{};
+            uint32_t ip=0,gw=0,sn=0;
+            nvs_handle_t h;
+            if(nvs_open("pb_size_probe",NVS_READONLY,&h)!=ESP_OK)return false;
+            size_t sz=sizeof(ssid);esp_err_t se=nvs_get_str(h,"ssid",ssid,&sz);
+            sz=sizeof(pass);esp_err_t pe=nvs_get_str(h,"psk",pass,&sz);
+            if(pe==ESP_ERR_NVS_NOT_FOUND)pass[0]=0;else if(pe!=ESP_OK)se=pe;
+            sz=sizeof(settingsPin);(void)nvs_get_str(h,"pin",settingsPin,&sz);
+            (void)nvs_get_u32(h,"ip",&ip);(void)nvs_get_u32(h,"gw",&gw);(void)nvs_get_u32(h,"sn",&sn);
+            nvs_close(h);
+            if(se!=ESP_OK || !ssid[0])return false;
+            esp_err_t e=esp_netif_init();
+            if(e!=ESP_OK && e!=ESP_ERR_INVALID_STATE)return false;
+            e=esp_event_loop_create_default();
+            if(e!=ESP_OK && e!=ESP_ERR_INVALID_STATE)return false;
+            station=esp_netif_create_default_wifi_sta();
+            if(!station)return false;
+            wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
+            init.nvs_enable=0;
+            if(esp_wifi_init(&init)!=ESP_OK || esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK || esp_wifi_set_mode(WIFI_MODE_STA)!=ESP_OK)return false;
+            if((uint32_t)ip && (uint32_t)gw && (uint32_t)sn){
+              if(esp_netif_dhcpc_stop(station)!=ESP_OK)return false;
+              esp_netif_ip_info_t fixed{};fixed.ip.addr=(uint32_t)ip;fixed.gw.addr=(uint32_t)gw;fixed.netmask.addr=(uint32_t)sn;
+              if(esp_netif_set_ip_info(station,&fixed)!=ESP_OK)return false;
+            }
+            wifi_config_t cfg{};
+            memcpy(cfg.sta.ssid,ssid,strlen(ssid));memcpy(cfg.sta.password,pass,strlen(pass));
+            memset(pass,0,sizeof(pass));
+            e=esp_wifi_set_config(WIFI_IF_STA,&cfg);memset(&cfg,0,sizeof(cfg));
+            if(e!=ESP_OK || esp_wifi_start()!=ESP_OK || esp_wifi_connect()!=ESP_OK)return false;
+            uint32_t start=millis();
+            while(millis()-start<22000){
+              esp_netif_ip_info_t info{};wifi_ap_record_t ap{};
+              if(esp_wifi_sta_get_ap_info(&ap)==ESP_OK && esp_netif_get_ip_info(station,&info)==ESP_OK && info.ip.addr)return true;
+              delay(100);
+            }
+            return false;
+          }
+          static esp_err_t reply(httpd_req_t* r,const char* status,const char* type,const char* body){
+            httpd_resp_set_status(r,status);httpd_resp_set_type(r,type);
+            httpd_resp_set_hdr(r,"Cache-Control","no-store");
+            return httpd_resp_send(r,body,HTTPD_RESP_USE_STRLEN);
+          }
+          static bool allowed(httpd_req_t* r,bool post=false){
+            sockaddr_in remote{};socklen_t n=sizeof(remote);esp_netif_ip_info_t info{};
+            if(!restoreArmed || !station || getpeername(httpd_req_to_sockfd(r),(sockaddr*)&remote,&n)!=0 || remote.sin_family!=AF_INET || esp_netif_get_ip_info(station,&info)!=ESP_OK || !info.netmask.addr || ((remote.sin_addr.s_addr&info.netmask.addr)!=(info.ip.addr&info.netmask.addr))){reply(r,"403 Forbidden","text/plain","Local WiFi only");return false;}
+            if(settingsPin[0]){
+              char plain[24],expected[64],provided[64];unsigned char encoded[40];size_t olen=0;
+              snprintf(plain,sizeof(plain),"partybox:%s",settingsPin);
+              if(mbedtls_base64_encode(encoded,sizeof(encoded),&olen,(const unsigned char*)plain,strlen(plain))!=0){reply(r,"500 Internal Server Error","text/plain","Auth error");return false;}
+              snprintf(expected,sizeof(expected),"Basic %.*s",(int)olen,(const char*)encoded);memset(plain,0,sizeof(plain));
+              if(httpd_req_get_hdr_value_str(r,"Authorization",provided,sizeof(provided))!=ESP_OK || strcmp(expected,provided)){
+                httpd_resp_set_hdr(r,"WWW-Authenticate","Basic realm=\"partybox\"");reply(r,"401 Unauthorized","text/plain","Authentication required");return false;
+              }
+            }
+            if(post){
+              char origin[144],host[128],expected[144];
+              if(httpd_req_get_hdr_value_str(r,"Origin",origin,sizeof(origin))!=ESP_OK || httpd_req_get_hdr_value_str(r,"Host",host,sizeof(host))!=ESP_OK){reply(r,"403 Forbidden","text/plain","Origin denied");return false;}
+              snprintf(expected,sizeof(expected),"http://%s",host);
+              if(strcmp(origin,expected)){reply(r,"403 Forbidden","text/plain","Origin denied");return false;}
+            }
+            return true;
+          }
+          static const char page[]=R"HTML(<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PARTYBOX AI TEST</title><style>body{color:#f0f2f6;background:#14171e;font:16px system-ui;max-width:520px;margin:24px auto;padding:16px}section{background:#232833;padding:20px;border-radius:16px}button{width:100%;padding:14px;margin:6px 0;background:#303a47;color:white;border:1px solid #687483;border-radius:10px;font:inherit}button:disabled{opacity:.4}#find{background:#b8fc55;color:#111}small{color:#bec8d2}h1{margin-bottom:5px}</style><h1>PARTYBOX AI</h1><small>INFINITY 路 A2DP 路 TRIAL 04 SDK SIZE PROBE</small><p>Th峄� nghi峄噈 t岷 th峄漣; WLED s岷� 膽瓢峄 kh峄焛 膽峄檔g l岷 sau 3 ph煤t.</p><section><h2 id="state">膼ang 膽峄峜鈥�</h2><p id="info"></p><button id="find">Qu茅t v脿 k岷縯 n峄慽 INFINITY</button><button id="tone">Ph谩t 芒m th峄�</button><button id="stop">D峄玭g 芒m</button><button id="disconnect">Ng岷痶 Bluetooth</button><button id="return">Tr峄� l岷 WLED ngay</button><p id="msg"></p></section><p>Ng岷痶 Bluetooth INFINITY tr锚n 膽i峄噉 tho岷 tr瓢峄沜 khi k岷縯 n峄慽. Gi岷 芒m l瓢峄g tr锚n loa. Ch瓢a c贸 AI, ch瓢a ch岷 LED trong phi锚n th峄�.</p><script>const $=x=>document.getElementById(x),ids=['find','tone','stop','disconnect','return'];let busy=false;const labels={off:'Bluetooth ch瓢a b岷璽',starting:'膼ang kh峄焛 t岷',idle:'Ch瓢a k岷縯 n峄慽',scanning:'膼ang t矛m loa',connecting:'膼ang k岷縯 n峄慽',connected:'膼茫 k岷縯 n峄慽 INFINITY',checking:'膼ang chu岷﹏ b峄�',testing:'膼ang ph谩t',stopping:'膼ang d峄玭g',error:'L峄梚 Bluetooth',not_found:'Kh么ng t矛m th岷 INFINITY',low_heap:'Thi岷縰 RAM'};async function refresh(){try{let r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);let s=await r.json();$('state').textContent=labels[s.phase]||s.phase;$('info').textContent=`RAM ${Math.round(s.heap/1024)} KiB 路 WLED tr峄� l岷 sau ${s.sec}s 路 l峄梚 ${s.err}`;for(let id of ids)$(id).disabled=busy||!(id==='return'||id==='find'&&['off','idle','not_found'].includes(s.phase)||id==='tone'&&s.phase==='connected'||id==='stop'&&['checking','testing'].includes(s.phase)||id==='disconnect'&&['checking','testing','connected'].includes(s.phase));}catch(e){$('state').textContent='M岷 k岷縯 n峄慽 / 膽ang tr峄� l岷 WLED';for(let id of ids)$(id).disabled=true;}}for(let id of ids){$(id).disabled=true;$(id).onclick=async()=>{if(busy)return;busy=true;try{let r=await fetch('/cmd?cmd='+id,{method:'POST'});$('msg').textContent=await r.text();}catch(e){$('msg').textContent='M岷 k岷縯 n峄慽';}finally{busy=false;refresh();}}}refresh();setInterval(refresh,1200);</script></html>)HTML";
+          static esp_err_t rootHandler(httpd_req_t* r){if(!allowed(r))return ESP_OK;return reply(r,"200 OK","text/html; charset=utf-8",page);}
+          static esp_err_t statusHandler(httpd_req_t* r){
+            if (!allowed(r)) { return ESP_OK; }
+            uint32_t age = millis() - trialStart;
+            char s[240];
+            snprintf(s,sizeof(s),"{\"phase\":\"%s\",\"heap\":%u,\"largest\":%u,\"err\":%d,\"sec\":%u}",PB::stateText(PB::phase.load()),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),PB::err.load(),(unsigned)(age>=trialMs?0:(trialMs-age)/1000));
+            return reply(r,"200 OK","application/json",s);
+          }
+          static esp_err_t cmdHandler(httpd_req_t* r){
+            if(!allowed(r,true))return ESP_OK;
+            char q[48],c[24];
+            if(httpd_req_get_url_query_str(r,q,sizeof(q))!=ESP_OK || httpd_query_key_value(q,"cmd",c,sizeof(c))!=ESP_OK)return reply(r,"400 Bad Request","text/plain","Missing command");
+            using namespace PB;int p=phase.load(),a=None;
+            if(!strcmp(c,"return")){reply(r,"200 OK","text/plain","Returning to WLED");delay(150);esp_restart();return ESP_OK;}
+            if(!strcmp(c,"find")&&(p==Off||p==Idle||p==NotFound))a=Find;
+            else if(!strcmp(c,"tone")&&p==Linked)a=Tone;
+            else if(!strcmp(c,"stop")&&(p==Playing||p==Checking))a=Stop;
+            else if(!strcmp(c,"disconnect")&&(p==Linked||p==Playing||p==Checking))a=Disconnect;
+            int expected=None;if(a==None||!action.compare_exchange_strong(expected,a))return reply(r,"409 Conflict","text/plain","Unavailable");
+            return reply(r,"202 Accepted","text/plain","Accepted");
+          }
+          static bool startWeb(){
+            httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();cfg.lru_purge_enable=true;cfg.max_open_sockets=4;cfg.recv_wait_timeout=3;cfg.send_wait_timeout=3;
+            if(httpd_start(&web,&cfg)!=ESP_OK)return false;
+            httpd_uri_t root{};root.uri="/";root.method=HTTP_GET;root.handler=rootHandler;
+            httpd_uri_t status{};status.uri="/status";status.method=HTTP_GET;status.handler=statusHandler;
+            httpd_uri_t cmd{};cmd.uri="/cmd";cmd.method=HTTP_POST;cmd.handler=cmdHandler;
+            return httpd_register_uri_handler(web,&root)==ESP_OK && httpd_register_uri_handler(web,&status)==ESP_OK && httpd_register_uri_handler(web,&cmd)==ESP_OK;
+          }
+          static void setup(){
+            restoreArmed=armReturn();
+            if(!restoreArmed){puts("Return not armed; no Bluetooth test");return;}
+            // Never erase NVS on init failure.
+            if(nvs_flash_init()!=ESP_OK || !loadWifi() || !startWeb()){esp_restart();return;}
+          }
+          static void loop(){if(!restoreArmed){delay(250);return;}
+              using namespace PB;int a=action.exchange(None);int p=phase.load();
+              if(a==Find && (p==Off||p==Idle||p==NotFound)) {
+                if(initialized.load())scan();else {state(Starting);if(xTaskCreate(initTask,"pb_bt_init",4096,nullptr,1,nullptr)!=pdPASS)failure(ESP_ERR_NO_MEM);}
+              } else if(a==Tone && p==Linked){err=0;state(Checking);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY));}
+              else if(a==Stop && (p==Playing||p==Checking)){toneOn=false;remaining=0;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if(a==Disconnect && (p==Linked||p==Playing||p==Checking)){toneOn=false;remaining=0;state(Connecting);ok(esp_a2d_source_disconnect(peer));}
+              p=phase.load();uint32_t age=millis()-started.load();
+              if(p==Playing && (!toneOn.load()||age>8000)){toneOn=false;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if((p==Checking||p==Suspending) && age>6000){toneOn=false;err=-6;state(Linked);}
+              else if(p==Connecting && age>20000){toneOn=false;err=-7;state(Fault);esp_a2d_source_disconnect(peer);}
+              else if(p==Scan && age>25000){err=-8;state(Fault);esp_bt_gap_cancel_discovery();}
+
+            delay(2);
+          }
+          // Link real dependency entry points for a size measurement. Never run this probe.
+          static volatile bool run_size_probe = false;
+          static volatile int probe_result = 0;
+          static __attribute__((noinline)) void ai_dependency_probe(){
+            int err=0;
+            OpusEncoder* enc=opus_encoder_create(16000,1,OPUS_APPLICATION_VOIP,&err);
+            OpusDecoder* dec=opus_decoder_create(24000,1,&err);
+            opus_int16 input[320]={};
+            opus_int16 output[1440]={};
+            unsigned char packet[512]={};
+            if(enc){
+              opus_encoder_ctl(enc,OPUS_SET_BITRATE(16000));
+              int n=opus_encode(enc,input,320,packet,sizeof(packet));
+              if(n>0 && dec)probe_result=opus_decode(dec,packet,n,output,1440,0);
+              opus_encoder_destroy(enc);
+            }
+            if(dec)opus_decoder_destroy(dec);
+            esp_websocket_client_config_t ws={};
+            ws.uri="wss://example.invalid/";
+            ws.crt_bundle_attach=esp_crt_bundle_attach;
+            esp_websocket_client_handle_t client=esp_websocket_client_init(&ws);
+            if(client){
+              if(esp_websocket_client_start(client)==ESP_OK){
+                probe_result=esp_websocket_client_send_bin(client,(const char*)packet,1,pdMS_TO_TICKS(100));
+                esp_websocket_client_stop(client);
+              }
+              esp_websocket_client_destroy(client);
+            }
+            cJSON* root=cJSON_Parse("{\"type\":\"hello\"}");
+            if(root){cJSON_AddNumberToObject(root,"sample_rate",16000);char* text=cJSON_PrintUnformatted(root);cJSON_free(text);cJSON_Delete(root);}
+            adc1_config_width(ADC_WIDTH_BIT_12);
+            adc1_config_channel_atten(ADC1_CHANNEL_7,ADC_ATTEN_DB_11);
+            probe_result=adc1_get_raw(ADC1_CHANNEL_7);
+            rmt_config_t rc={};
+            rc.rmt_mode=RMT_MODE_TX;rc.channel=RMT_CHANNEL_0;rc.gpio_num=GPIO_NUM_2;rc.clk_div=2;rc.mem_block_num=1;
+            if(rmt_config(&rc)==ESP_OK && rmt_driver_install(rc.channel,0,0)==ESP_OK){
+              rmt_item32_t item={};item.level0=1;item.duration0=16;item.level1=0;item.duration1=34;
+              rmt_write_items(rc.channel,&item,1,true);rmt_driver_uninstall(rc.channel);
+            }
+            const esp_partition_t* dst=esp_ota_get_next_update_partition(nullptr);
+            esp_ota_handle_t handle=0;
+            if(dst && dst==esp_ota_get_running_partition() && esp_ota_begin(dst,OTA_SIZE_UNKNOWN,&handle)==ESP_OK){esp_ota_write(handle,packet,1);esp_ota_end(handle);}
+          }
+          extern "C" void app_main(){
+            // Preserve all referenced paths in the image without creating an installable artifact.
+            if(run_size_probe){ai_dependency_probe();setup();for(;;)loop();}
+            for(;;)delay(1000);
+          }
+          PB_EOF
+      - name: Fetch pinned Opus source
+        run: |
+          git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git trial/opus
+          git -C trial/opus rev-parse HEAD | tee opus-revision.txt
+      - name: Build native SDK and measure components
+        run: |
+          set -eo pipefail
+          source /opt/esp/idf/export.sh
+          cd trial
+          idf.py set-target esp32 2>&1 | tee ../configure.log
+          set +e
+          idf.py build 2>&1 | tee ../build.log
+          result=${PIPESTATUS[0]}
+          if [ -f build/partybox_size_probe.elf ]; then
+            idf.py size-components 2>&1 | tee ../components.txt
+          fi
+          if [ -f build/partybox_size_probe.bin ]; then
+            python3 -c 'from pathlib import Path; n=Path("build/partybox_size_probe.bin").stat().st_size; print(f"Image bytes: {n}; OTA remaining bytes: {0x180000-n}")' | tee ../image-size.txt
+          fi
+          exit "$result"
+      - name: Validate SDK configuration and write size report
+        if: always()
+        run: |
+          python3 - <<'PYREPORT'
+          from pathlib import Path
+          import hashlib, re, struct, shutil
+          p=Path('trial/build/partybox_size_probe.bin')
+          if not p.is_file():
+              print('No image generated; inspect build log.'); raise SystemExit(0)
+          b=p.read_bytes()
+          assert b[0]==0xe9 and struct.unpack_from('<H',b,12)[0]==0, 'Not classic ESP32 application'
+          cfg=Path('trial/sdkconfig').read_text()
+          required=['CONFIG_BT_ENABLED=y','CONFIG_BT_CLASSIC_ENABLED=y','CONFIG_BT_A2DP_ENABLE=y','CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y']
+          for setting in required:
+              assert setting in cfg.splitlines(), f'Missing intended SDK config: {setting}'
+          for setting in ['CONFIG_BT_BLE_ENABLED=y','CONFIG_BT_SPP_ENABLED=y','CONFIG_BT_HFP_ENABLE=y']:
+              assert setting not in cfg.splitlines(), f'Unexpected enabled profile: {setting}'
+          cache=Path('trial/build/CMakeCache.txt').read_text()
+          assert 'OPUS_FIXED_POINT:BOOL=ON' in cache, 'Expected fixed-point Opus'
+          maptext=Path('trial/build/partybox_size_probe.map').read_text()
+          for symbol in ['opus_encode','opus_decode','esp_websocket_client_start','esp_crt_bundle_attach','adc1_get_raw','rmt_write_items','esp_ota_write']:
+              assert symbol in maptext, f'Missing dependency symbol: {symbol}'
+          out=Path('probe-report');out.mkdir(exist_ok=True)
+          limit=0x180000; baseline=1034736
+          report=f'''BUILD-SIZE PROBE ONLY - NO INSTALLABLE BIN INCLUDED
+          ESP-IDF 4.4.8, Classic Bluetooth / A2DP, native HTTP/Wi-Fi, Opus, WSS/TLS, JSON, ADC, RMT, OTA entry points
+          Firmware bytes: {len(b)}
+          OTA limit: {limit}
+          Remaining bytes: {limit-len(b)}
+          Change vs TRIAL04 FIX: {len(b)-baseline:+d} bytes
+          SHA256 (internal build image): {hashlib.sha256(b).hexdigest()}
+          IMPORTANT: dependency-size probe only. No complete Xiaozhi protocol, audio pipeline, WLED LittleFS credential reader, full LED effects, or hardware testing. Do not flash.
+          '''
+          (out/'REPORT.txt').write_text(report)
+          (out/'sdkconfig-selected.txt').write_text('\n'.join(l for l in cfg.splitlines() if re.search(r'CONFIG_(BT|COMPILER_OPTIMIZATION|LOG_DEFAULT_LEVEL|ESP_COREDUMP|PARTITION_TABLE|MBEDTLS)',l))+'\n')
+          for p in [Path('components.txt'),Path('opus-revision.txt'),Path('trial/build/partybox_size_probe.map')]:
+              if p.is_file():shutil.copyfile(p,out/p.name)
+          print(report)
+          PYREPORT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PARTYBOX-AI-TRIAL05-AI-LOG
+          path: |
+            configure.log
+            build.log
+            components.txt
+            trial/sdkconfig
+            image-size.txt
+            opus-revision.txt
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PARTYBOX-AI-TRIAL05-AI-REPORT
+          path: probe-report/
+          if-no-files-found: ignore
