@@ -1,0 +1,56 @@
+name: PARTYBOX AI - TRIAL 06 Official protocol reference (NO BIN)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Fetch official Xiaozhi reference source (read only)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/78/xiaozhi-esp32.git upstream
+          git -C upstream rev-parse HEAD | tee upstream-revision.txt
+      - name: Collect protocol and device activation references
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, shutil, subprocess
+          root=pathlib.Path('upstream')
+          out=pathlib.Path('official-reference'); out.mkdir(exist_ok=True)
+          patterns=re.compile(r'api\.tenclass\.net|xiaozhi\.me|OTA_URL|ota_url|websocket_url|Protocol-Version|Device-Id|Client-Id|Authorization|activation|audio_params|session_id|SendHello|SendStartListening|SendStopListening|SendAudio|ParseServerHello|GetChallenge|GetActivation',re.I)
+          exact={'ota.cc','ota.h','ota.cpp','protocol.cc','protocol.h','websocket_protocol.cc','websocket_protocol.h','mqtt_protocol.cc','mqtt_protocol.h','application.cc','application.h','Kconfig.projbuild','sdkconfig.defaults','CMakeLists.txt','idf_component.yml','audio_service.cc','audio_service.h','audio_codec.h','system_info.cc','system_info.h','settings.cc','settings.h'}
+          candidates=[]
+          for p in root.rglob('*'):
+              if not p.is_file() or '.git' in p.parts or p.stat().st_size>600_000: continue
+              rel=p.relative_to(root)
+              if p.suffix.lower() not in {'.cc','.cpp','.c','.h','.hpp','.md','.json','.yml','.yaml','.txt','.cmake','.py'} and not p.name.startswith(('sdkconfig','Kconfig')): continue
+              if any(x in rel.parts for x in ('boards','assets','fonts','images')): continue
+              try: s=p.read_text(encoding='utf-8')
+              except (UnicodeError,OSError): continue
+              hits=[(i,line) for i,line in enumerate(s.splitlines(),1) if patterns.search(line)]
+              if p.name in exact or (hits and ('protocol' in str(rel).lower() or 'ota' in str(rel).lower() or 'readme' in p.name.lower() or p.name.startswith(('sdkconfig','Kconfig')))):
+                  candidates.append((p,rel,hits))
+          lines=['XIAOZHI REFERENCE SOURCE - NO BUILD, NO FIRMWARE, NO DEVICE ACCESS', 'Repository: https://github.com/78/xiaozhi-esp32', 'Revision: '+subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(), '', 'References below are upstream source, not proof of current live server availability or account activation. No credentials are required or collected.', '']
+          for p,rel,hits in sorted(candidates,key=lambda x:str(x[1])):
+              dest=out/'source'/rel; dest.parent.mkdir(parents=True,exist_ok=True); shutil.copyfile(p,dest)
+              if hits:
+                  lines.append('--- '+str(rel)+' ---')
+                  lines.extend(f'{i}: {line[:600]}' for i,line in hits)
+                  lines.append('')
+          for p in root.glob('LICENSE*'):
+              if p.is_file(): shutil.copyfile(p,out/p.name)
+          lines.append(f'Copied {len(candidates)} reference source files.')
+          (out/'REPORT.txt').write_text('\n'.join(lines)+'\n',encoding='utf-8')
+          print('\n'.join(lines[:120]))
+          if not candidates: raise SystemExit('No relevant source files found; inspect upstream layout.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PARTYBOX-AI-TRIAL06-OFFICIAL-REFERENCE
+          path: |
+            official-reference/
+            upstream-revision.txt
+          if-no-files-found: warn
