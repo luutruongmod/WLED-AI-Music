@@ -1,0 +1,1292 @@
+name: PARTYBOX AI - V1.0 REG FIX candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: espressif/idf:v4.4.8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Create functional candidate
+        run: |
+          mkdir -p trial/main
+          cat > trial/CMakeLists.txt <<'PB_EOF'
+          cmake_minimum_required(VERSION 3.16)
+          include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+          set(PROJECT_VER "1.0.0")
+          project(partybox_ai_v10)
+          set(OPUS_FIXED_POINT ON CACHE BOOL "Fixed point Opus" FORCE)
+          set(OPUS_BUILD_TESTING OFF CACHE BOOL "No tests" FORCE)
+          set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "No CLI" FORCE)
+          set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "No pkg config" FORCE)
+          set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "No install config" FORCE)
+          add_subdirectory(opus opus-build EXCLUDE_FROM_ALL)
+          target_compile_options(opus PRIVATE -Os -ffunction-sections -fdata-sections)
+          PB_EOF
+          cat > trial/main/CMakeLists.txt <<'PB_EOF'
+          idf_component_register(SRCS "main.cpp" "littlefs/lfs.c" "littlefs/lfs_util.c" INCLUDE_DIRS "." "littlefs" REQUIRES bt esp_wifi esp_netif esp_event esp_http_server lwip mbedtls app_update esp_timer nvs_flash esp_http_client esp_websocket_client mqtt json driver)
+          target_link_libraries(${COMPONENT_LIB} PRIVATE opus)
+          target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=misleading-indentation)
+          target_compile_definitions(${COMPONENT_LIB} PRIVATE LFS_NO_DEBUG LFS_NO_WARN LFS_NO_ERROR)
+          target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,-u,partybox_migration_tag")
+          PB_EOF
+          cat > trial/original.csv <<'PB_EOF'
+          # Name, Type, SubType, Offset, Size, Flags
+          nvs,data,nvs,0x9000,0x5000,
+          otadata,data,ota,0xe000,0x2000,
+          app0,app,ota_0,0x10000,0x180000,
+          app1,app,ota_1,0x190000,0x180000,
+          spiffs,data,spiffs,0x310000,0xF0000,
+          PB_EOF
+          cat > trial/sdkconfig.defaults <<'PB_EOF'
+          CONFIG_IDF_TARGET="esp32"
+          CONFIG_PARTITION_TABLE_CUSTOM=y
+          CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="original.csv"
+          CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+          CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+          CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+          CONFIG_BT_ENABLED=y
+          CONFIG_BT_BLUEDROID_ENABLED=y
+          CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+          CONFIG_BT_CLASSIC_ENABLED=y
+          CONFIG_BT_A2DP_ENABLE=y
+          CONFIG_BT_SSP_ENABLED=y
+          # CONFIG_BT_BLE_ENABLED is not set
+          # CONFIG_BT_SPP_ENABLED is not set
+          # CONFIG_BT_HFP_ENABLE is not set
+          # CONFIG_BT_HID_ENABLED is not set
+          CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+          CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
+          CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+          CONFIG_HTTPD_MAX_URI_LEN=512
+          CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
+          CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+          PB_EOF
+          cat > trial/main/main.cpp <<'PB_EOF'
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <esp_system.h>
+          #include <esp_partition.h>
+          #include <nvs_flash.h>
+          #include <nvs.h>
+          #include <esp_wifi.h>
+          #include <esp_netif.h>
+          #include <esp_event.h>
+          #include <esp_http_server.h>
+          #include <lwip/sockets.h>
+          #include <mbedtls/base64.h>
+          #include <esp_ota_ops.h>
+          #include <esp_timer.h>
+          #include <sdkconfig.h>
+          #if !defined(CONFIG_BT_ENABLED) || !(defined(CONFIG_BT_BLUEDROID_ENABLED) || defined(CONFIG_BLUEDROID_ENABLED))
+          #error "PARTYBOX: this framework does not include Classic Bluetooth/Bluedroid"
+          #endif
+          #include <esp_bt.h>
+          #include <esp_bt_main.h>
+          #include <esp_bt_device.h>
+          #include <esp_gap_bt_api.h>
+          #include <esp_a2dp_api.h>
+          #include <esp_heap_caps.h>
+          #include <cJSON.h>
+          #include <driver/adc.h>
+          #include <driver/rmt.h>
+          #include <atomic>
+          #include <cstring>
+          #include <ctime>
+          #include <esp_crt_bundle.h>
+          #include <esp_sntp.h>
+          #include <lfs.h>
+          #include <mbedtls/sha256.h>
+          #include <mbedtls/aes.h>
+          #include <esp_websocket_client.h>
+          #include <mqtt_client.h>
+          #include <opus.h>
+          #include <driver/i2s.h>
+          #include <freertos/queue.h>
+          #include <lwip/netdb.h>
+          #include <new>
+          // Explicit migration compatibility tag for the existing ESP32_V4 layout.
+          // This is PARTYBOX, NOT WLED; the tag alone does not establish runtime safety.
+          struct __attribute__((packed)) MigrationTag {
+            uint32_t magic, version; char firmware[48], release[48]; uint32_t hash; uint8_t minimum[3];
+          };
+          extern "C" const MigrationTag partybox_migration_tag __attribute__((used,section(".rodata_custom_desc"))) = {
+            0x57535453,2,"17.0.0-partybox-ai10reg","ESP32_V4",3706190747u,{17,0,0}
+          };
+          static_assert(sizeof(MigrationTag)==111,"metadata size");
+
+          // Integrated trial: one-turn Xiaozhi, A2DP speech, analog MIC and 104 GRB LEDs.
+          static uint32_t millis(){return static_cast<uint32_t>(esp_timer_get_time()/1000);}
+          static void delay(uint32_t ms){TickType_t ticks=pdMS_TO_TICKS(ms);vTaskDelay(ticks?ticks:1);}
+          namespace PB {
+          enum Phase { Off, Starting, Idle, Scan, Connecting, Linked, Checking, Playing, Suspending, Fault, NotFound, LowHeap };
+          enum Action { None, Find, Tone, Stop, Disconnect, Voice };
+          static std::atomic<int> phase{Off}, action{None}, err{0};
+          static std::atomic<bool> initialized{false}, found{false}, toneOn{false};
+          static std::atomic<uint32_t> remaining{0}, started{0};
+          static esp_bd_addr_t peer{};
+          static uint32_t osc=0;
+          static std::atomic<bool> voiceMode{false},mediaReady{false};
+          static std::atomic<unsigned> voiceHead{0},voiceTail{0},voiceEpoch{0};
+          static std::atomic<int> voiceRate{24000};
+          static int16_t voiceRing[8192];
+          static bool pushVoice(int16_t v){unsigned h=voiceHead.load(),t=voiceTail.load();if(h-t>=8192)return false;voiceRing[h%8192]=v;voiceHead.store(h+1);return true;}
+          static bool popVoice(int16_t& v){unsigned t=voiceTail.load();if(t==voiceHead.load())return false;v=voiceRing[t%8192];voiceTail.store(t+1);return true;}
+          static constexpr uint32_t totalFrames() { return 110250; }
+          static bool samePeer(const uint8_t *bda) { return found.load() && memcmp(peer,bda,6)==0; }
+          static void failure(esp_err_t e) { toneOn=false; err=(int)e; phase=Fault; }
+          static bool ok(esp_err_t e) { if(e==ESP_OK)return true; failure(e);return false; }
+          static void state(int p) { started=millis(); phase=p; }
+          static bool nameMatches(const uint8_t *p, size_t n) {
+            static const char target[]="INFINITY";
+            while(n && p[n-1]==0)--n;
+            return n==sizeof(target)-1 && memcmp(p,target,n)==0;
+          }
+          static void gap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_BT_GAP_DISC_RES_EVT: {
+                if(phase!=Scan || found.load())break;
+                bool match=false;
+                for(int i=0;i<p->disc_res.num_prop;i++) {
+                  const auto &v=p->disc_res.prop[i];
+                  if(!v.val || v.len<=0)continue;
+                  if(v.type==ESP_BT_GAP_DEV_PROP_BDNAME) match |= nameMatches((const uint8_t*)v.val,v.len);
+                  if(v.type==ESP_BT_GAP_DEV_PROP_EIR && v.len>=240) {
+                    uint8_t n=0;
+                    uint8_t *s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME,&n);
+                    if(!s) s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME,&n);
+                    if(s)match |= nameMatches(s,n);
+                  }
+                }
+                if(match) {memcpy(peer,p->disc_res.bda,6);found=true;esp_bt_gap_cancel_discovery();}
+                break;
+              }
+              case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+                if(p->disc_st_chg.state==ESP_BT_GAP_DISCOVERY_STOPPED && phase==Scan) {
+                  if(!found.load())state(NotFound);
+                  else {state(Connecting);ok(esp_a2d_source_connect(peer));}
+                }
+                break;
+              case ESP_BT_GAP_PIN_REQ_EVT: {
+                esp_bt_pin_code_t code={ '0','0','0','0' };
+                bool accept=samePeer(p->pin_req.bda) && !p->pin_req.min_16_digit;
+                esp_bt_gap_pin_reply(p->pin_req.bda,accept,accept?4:0,code);break;
+              }
+              case ESP_BT_GAP_CFM_REQ_EVT:
+                esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda,samePeer(p->cfm_req.bda));break;
+              default:break;
+            }
+          }
+          static int32_t audio(uint8_t *data,int32_t len) {
+            if(!data || len<=0)return 0;
+            memset(data,0,len);
+            if(voiceMode.load()){
+              static unsigned fraction=0,epoch=0;static int16_t held=0;
+              if(epoch!=voiceEpoch.load()){epoch=voiceEpoch.load();fraction=44100;held=0;}
+              unsigned rate=voiceRate.load();
+              for(int32_t i=0;i+3<len;i+=4){while(fraction>=44100){fraction-=44100;if(!popVoice(held))held=0;}fraction+=rate;int16_t v=held/2;uint16_t u=(uint16_t)v;data[i]=data[i+2]=u&255;data[i+1]=data[i+3]=u>>8;}
+              return len;
+            }
+            if(!toneOn.load())return len;
+            uint32_t rem=remaining.load();
+            // Quiet 440 Hz triangle wave, stereo, ~2.5 seconds; fade at both ends.
+            for(int32_t i=0;i+3<len && rem && toneOn.load();i+=4,--rem) {
+              osc+=440; if(osc>=44100)osc-=44100;
+              int32_t v=osc<22050?(int32_t)osc*2:88200-(int32_t)osc*2;
+              int32_t sample=(v-22050)*1200/22050;
+              const uint32_t total=totalFrames(), fade=2205;
+              uint32_t edge=rem<total-rem?rem:total-rem;
+              if(edge<fade) sample=sample*(int32_t)edge/(int32_t)fade;
+              uint16_t u=(uint16_t)(int16_t)sample;
+              data[i]=data[i+2]=u&255;data[i+1]=data[i+3]=u>>8;
+            }
+            remaining=rem;
+            if(!rem)toneOn=false;
+            return len;
+          }
+          static void a2dp(esp_a2d_cb_event_t event,esp_a2d_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_A2D_CONNECTION_STATE_EVT:
+                if(!samePeer(p->conn_stat.remote_bda))break;
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_CONNECTED)state(Linked);
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_DISCONNECTED){voiceMode=false;mediaReady=false;toneOn=false;remaining=0;state(Idle);}
+                break;
+              case ESP_A2D_MEDIA_CTRL_ACK_EVT:
+                if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY && phase==Checking) {
+                  if(p->media_ctrl_stat.status==ESP_A2D_MEDIA_CTRL_ACK_SUCCESS){remaining=totalFrames();toneOn=!voiceMode.load();state(Playing);if(!ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START))){toneOn=false;voiceMode=false;}}
+                  else {err=-3;state(Linked);}
+                } else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_START) {if(p->media_ctrl_stat.status==ESP_A2D_MEDIA_CTRL_ACK_SUCCESS){mediaReady=true;}else{voiceMode=false;mediaReady=false;toneOn=false;err=-4;state(Linked);}}
+                else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_SUSPEND && phase==Suspending){if(p->media_ctrl_stat.status!=ESP_A2D_MEDIA_CTRL_ACK_SUCCESS)err=-5;state(Linked);}
+                break;
+              default:break;
+            }
+          }
+          static void scan() {
+            if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<28000){state(LowHeap);err=-2;return;}
+            found=false;err=0;state(Scan);ok(esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,8,0));
+          }
+          static void initTask(void*) {
+            do {
+              if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<90000 || heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<32000){err=-2;state(LowHeap);break;}
+              if(esp_bt_controller_get_status()!=ESP_BT_CONTROLLER_STATUS_IDLE){failure(ESP_ERR_INVALID_STATE);break;}
+              // No BLE used by this trial build. Free BLE controller memory until reboot.
+              (void)esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+              esp_bt_controller_config_t cfg=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+              cfg.mode=ESP_BT_MODE_CLASSIC_BT;
+              if(!ok(esp_bt_controller_init(&cfg)))break;
+              if(!ok(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT)))break;
+              if(!ok(esp_bluedroid_init()))break;
+              if(!ok(esp_bluedroid_enable()))break;
+              if(!ok(esp_bt_dev_set_device_name("PARTYBOX ULTRA")))break;
+              if(!ok(esp_bt_gap_register_callback(gap)))break;
+              if(!ok(esp_a2d_register_callback(a2dp)))break;
+              if(!ok(esp_a2d_source_register_data_callback(audio)))break;
+              if(!ok(esp_a2d_source_init()))break;
+              initialized=true;
+              // Give the BT task time to finish asynchronous profile setup before discovery.
+              vTaskDelay(pdMS_TO_TICKS(700));scan();
+            } while(false);
+            vTaskDelete(nullptr);
+          }
+          static const char* stateText(int p){switch(p){case Off:return "off";case Starting:return "starting";case Idle:return "idle";case Scan:return "scanning";case Connecting:return "connecting";case Linked:return "connected";case Checking:return "checking";case Playing:return "testing";case Suspending:return "stopping";case Fault:return "error";case NotFound:return "not_found";case LowHeap:return "low_heap";default:return "unknown";}}
+
+          } // namespace PB
+          static httpd_handle_t web=nullptr;
+          static esp_netif_t *station=nullptr;
+          static bool restoreArmed=false;
+          static bool rescueMode=false;
+          static const char rescuePassword[]="PB09-b43d802466";
+          static char settingsPin[5]{};
+          static const uint32_t trialMs=600000;
+          static uint32_t trialStart=0;
+          static esp_timer_handle_t trialTimer=nullptr;
+          static void returnToWled(void*) { esp_restart(); }
+          // Select the previous, validated application BEFORE Wi-Fi or Bluetooth.
+          // This is a proposed trial mechanism, not a guarantee of hardware recovery.
+          static bool isWled(const esp_partition_t* part) {
+            if(!part)return false;
+            esp_app_desc_t desc{};
+            if(esp_ota_get_partition_description(part,&desc)!=ESP_OK)return false;
+            uint8_t head[1024];
+            if(esp_partition_read(part,0,head,sizeof(head))!=ESP_OK)return false;
+            for(size_t i=256;i+sizeof(MigrationTag)<=sizeof(head);++i){
+              MigrationTag tag{};memcpy(&tag,head+i,sizeof(tag));
+              if(tag.magic!=0x57535453 || (tag.version!=1 && tag.version!=2))continue;
+              if(!memchr(tag.release,0,sizeof(tag.release))||!memchr(tag.firmware,0,sizeof(tag.firmware)))continue;
+              if(strcmp(tag.release,"ESP32_V4")!=0 && strcmp(tag.release,"ESP32")!=0)continue;
+              if(strstr(tag.firmware,"partybox"))continue;
+              uint32_t check=5381;for(const unsigned char* q=(const unsigned char*)tag.release;*q;++q)check=check*33+*q;
+              if(check==tag.hash)return true;
+            }
+            return false;
+          }
+          static bool armReturn() {
+            const esp_partition_t *running=esp_ota_get_running_partition();
+            const esp_partition_t *other=esp_ota_get_next_update_partition(nullptr);
+            if(!running || !other || running->size!=0x180000 || other->size!=0x180000 ||
+               !((running->address==0x10000 && other->address==0x190000)||(running->address==0x190000 && other->address==0x10000))) return false;
+            if(!isWled(other))return false;
+            if(esp_ota_set_boot_partition(other)!=ESP_OK) return false;
+            const esp_partition_t* boot=esp_ota_get_boot_partition();
+            if(!boot || boot->address!=other->address) return false;
+            esp_timer_create_args_t args{}; args.callback=returnToWled; args.name="return_wled";
+            if(esp_timer_create(&args,&trialTimer)!=ESP_OK || esp_timer_start_once(trialTimer,600000000ULL)!=ESP_OK){esp_restart();return false;}
+            trialStart=millis();return true;
+          }
+
+          // Read the original LittleFS partition directly: no VFS formatting, erase, or program.
+          static int fsRead(const struct lfs_config* c,lfs_block_t block,lfs_off_t off,void* data,lfs_size_t n){
+            const auto* p=static_cast<const esp_partition_t*>(c->context);
+            if(block>=c->block_count || off>c->block_size || n>c->block_size-off)return LFS_ERR_IO;
+            return esp_partition_read(p,(size_t)block*c->block_size+off,data,n)==ESP_OK?0:LFS_ERR_IO;
+          }
+          static int fsProg(const struct lfs_config*,lfs_block_t,lfs_off_t,const void*,lfs_size_t){return LFS_ERR_IO;}
+          static int fsErase(const struct lfs_config*,lfs_block_t){return LFS_ERR_IO;}
+          static int fsSync(const struct lfs_config*){return 0;}
+          static cJSON* readJson(lfs_t* fs,const char* path,size_t max){
+            lfs_file_t f{};
+            if(lfs_file_open(fs,&f,path,LFS_O_RDONLY)<0)return nullptr;
+            lfs_soff_t len=lfs_file_size(fs,&f);
+            char* data=nullptr; cJSON* doc=nullptr;
+            if(len>0 && (size_t)len<=max){
+              data=(char*)malloc((size_t)len+1);
+              if(data && lfs_file_read(fs,&f,data,len)==len){data[len]=0;doc=cJSON_Parse(data);}
+            }
+            lfs_file_close(fs,&f);
+            if(data){memset(data,0,(size_t)len+1);free(data);}
+            return doc;
+          }
+          static cJSON* field(cJSON* o,const char* k){return cJSON_GetObjectItemCaseSensitive(o,k);}
+          static bool readString(cJSON* o,const char* key,char* dst,size_t cap,bool required){
+            cJSON* v=field(o,key); if(!v)return !required;
+            if(!cJSON_IsString(v)||!v->valuestring||strlen(v->valuestring)>=cap)return false;
+            strcpy(dst,v->valuestring);return true;
+          }
+          static uint32_t readIP(cJSON* a){
+            if(!cJSON_IsArray(a)||cJSON_GetArraySize(a)!=4)return 0;
+            uint32_t v=0;
+            for(int i=0;i<4;i++){cJSON* x=cJSON_GetArrayItem(a,i);if(!cJSON_IsNumber(x)||x->valueint<0||x->valueint>255)return 0;v|=((uint32_t)x->valueint)<<(i*8);}
+            return v;
+          }
+          static bool readWled(char* ssid,char* pass,uint32_t& ip,uint32_t& gw,uint32_t& sn,uint32_t& dnsAddress){
+            const esp_partition_t* p=esp_partition_find_first(ESP_PARTITION_TYPE_DATA,ESP_PARTITION_SUBTYPE_DATA_SPIFFS,"spiffs");
+            if(!p||p->address!=0x310000||p->size!=0xf0000)return false;
+            lfs_config c{};c.context=(void*)p;c.read=fsRead;c.prog=fsProg;c.erase=fsErase;c.sync=fsSync;
+            c.read_size=16;c.prog_size=16;c.block_size=4096;c.block_count=p->size/4096;c.block_cycles=500;c.cache_size=512;c.lookahead_size=32;
+            lfs_t fs{};if(lfs_mount(&fs,&c)<0)return false;
+            cJSON* cfg=readJson(&fs,"/cfg.json",65536);
+            cJSON* v=cJSON_GetArrayItem(field(field(cfg,"nw"),"ins"),0);
+            bool ok=readString(v,"ssid",ssid,33,true)&&ssid[0];
+            ip=readIP(field(v,"ip"));gw=readIP(field(v,"gw"));sn=readIP(field(v,"sn"));dnsAddress=readIP(field(field(cfg,"nw"),"dns"));
+            cJSON_Delete(cfg);
+            cJSON* sec=readJson(&fs,"/wsec.json",32768);
+            cJSON* entry=cJSON_GetArrayItem(field(field(sec,"nw"),"ins"),0);
+            ok=ok&&sec&&entry&&readString(entry,"psk",pass,65,true)&&readString(sec,"pin",settingsPin,sizeof(settingsPin),false);
+            cJSON_Delete(sec);lfs_unmount(&fs);return ok;
+          }
+          static bool loadWifi() {
+            char ssid[33]{},pass[65]{};
+            uint32_t ip=0,gw=0,sn=0,dnsAddress=0;
+            if(!readWled(ssid,pass,ip,gw,sn,dnsAddress))return false;
+            esp_err_t e=esp_netif_init();
+            if(e!=ESP_OK && e!=ESP_ERR_INVALID_STATE)return false;
+            e=esp_event_loop_create_default();
+            if(e!=ESP_OK && e!=ESP_ERR_INVALID_STATE)return false;
+            station=esp_netif_create_default_wifi_sta();
+            if(!station)return false;
+            wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
+            init.nvs_enable=0;
+            if(esp_wifi_init(&init)!=ESP_OK || esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK || esp_wifi_set_mode(WIFI_MODE_STA)!=ESP_OK)return false;
+            if((uint32_t)ip && (uint32_t)gw && (uint32_t)sn){
+              if(esp_netif_dhcpc_stop(station)!=ESP_OK)return false;
+              esp_netif_ip_info_t fixed{};fixed.ip.addr=(uint32_t)ip;fixed.gw.addr=(uint32_t)gw;fixed.netmask.addr=(uint32_t)sn;
+              if(esp_netif_set_ip_info(station,&fixed)!=ESP_OK)return false;
+              esp_netif_dns_info_t dns{};dns.ip.type=ESP_IPADDR_TYPE_V4;dns.ip.u_addr.ip4.addr=dnsAddress?dnsAddress:gw;
+              (void)esp_netif_set_dns_info(station,ESP_NETIF_DNS_MAIN,&dns);
+              if(dnsAddress && dnsAddress!=gw){dns.ip.u_addr.ip4.addr=gw;(void)esp_netif_set_dns_info(station,ESP_NETIF_DNS_BACKUP,&dns);}
+            }
+            wifi_config_t cfg{};
+            memcpy(cfg.sta.ssid,ssid,strlen(ssid));memcpy(cfg.sta.password,pass,strlen(pass));
+            memset(pass,0,sizeof(pass));
+            e=esp_wifi_set_config(WIFI_IF_STA,&cfg);memset(&cfg,0,sizeof(cfg));
+            if(e!=ESP_OK || esp_wifi_start()!=ESP_OK || esp_wifi_connect()!=ESP_OK)return false;
+            uint32_t start=millis();
+            while(millis()-start<22000){
+              esp_netif_ip_info_t info{};wifi_ap_record_t ap{};
+              if(esp_wifi_sta_get_ap_info(&ap)==ESP_OK && esp_netif_get_ip_info(station,&info)==ESP_OK && info.ip.addr)return true;
+              delay(100);
+            }
+            return false;
+          }
+          // Only used when automatic return could not be armed. No AI/BT in this mode.
+          static bool startRescueAP(){
+            if(!rescueMode)return false;
+            // Initialize existing NVS without erasing or changing its layout.
+            (void)nvs_flash_init();
+            esp_err_t e=esp_netif_init();if(e!=ESP_OK&&e!=ESP_ERR_INVALID_STATE)return false;
+            e=esp_event_loop_create_default();if(e!=ESP_OK&&e!=ESP_ERR_INVALID_STATE)return false;
+            station=esp_netif_create_default_wifi_ap();if(!station)return false;
+            wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();init.nvs_enable=0;
+            if(esp_wifi_init(&init)!=ESP_OK||esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK||esp_wifi_set_mode(WIFI_MODE_AP)!=ESP_OK)return false;
+            wifi_config_t ap{};const char* name="PARTYBOX-RECOVERY";
+            memcpy(ap.ap.ssid,name,strlen(name));ap.ap.ssid_len=strlen(name);
+            memcpy(ap.ap.password,rescuePassword,strlen(rescuePassword));ap.ap.authmode=WIFI_AUTH_WPA2_PSK;
+            ap.ap.channel=6;ap.ap.max_connection=1;
+            if(esp_wifi_set_config(WIFI_IF_AP,&ap)!=ESP_OK)return false;
+            return esp_wifi_start()==ESP_OK;
+          }
+          static esp_err_t reply(httpd_req_t* r,const char* status,const char* type,const char* body){
+            httpd_resp_set_status(r,status);httpd_resp_set_type(r,type);
+            httpd_resp_set_hdr(r,"Cache-Control","no-store");
+            return httpd_resp_send(r,body,HTTPD_RESP_USE_STRLEN);
+          }
+          // HTTPD may accept IPv4 peers through a dual-stack IPv6 listener.
+          // Only accept actual IPv4 or IPv4-mapped IPv6 on the station/AP subnet.
+          static bool peerIPv4(const sockaddr_storage& peer,socklen_t n,uint32_t& addr){
+            if(peer.ss_family==AF_INET && n>=sizeof(sockaddr_in)){
+              sockaddr_in v4{};memcpy(&v4,&peer,sizeof(v4));addr=v4.sin_addr.s_addr;return true;
+            }
+          #if LWIP_IPV6
+            if(peer.ss_family==AF_INET6 && n>=sizeof(sockaddr_in6)){
+              sockaddr_in6 v6{};memcpy(&v6,&peer,sizeof(v6));
+              const uint8_t* b=reinterpret_cast<const uint8_t*>(&v6.sin6_addr);
+              for(int i=0;i<10;++i)if(b[i]!=0)return false;
+              if(b[10]!=0xff||b[11]!=0xff)return false;
+              memcpy(&addr,b+12,4);return true;
+            }
+          #endif
+            return false;
+          }
+          static bool allowed(httpd_req_t* r,bool post=false){
+            sockaddr_storage remote{};socklen_t n=sizeof(remote);esp_netif_ip_info_t info{};uint32_t addr=0;
+            if((!restoreArmed && !rescueMode) || !station || getpeername(httpd_req_to_sockfd(r),(sockaddr*)&remote,&n)!=0 || !peerIPv4(remote,n,addr) || esp_netif_get_ip_info(station,&info)!=ESP_OK || !info.ip.addr || !info.netmask.addr || ((addr&info.netmask.addr)!=(info.ip.addr&info.netmask.addr))){reply(r,"403 Forbidden","text/plain","Local WiFi only");return false;}
+            if(settingsPin[0]){
+              char plain[24],expected[64],provided[64];unsigned char encoded[40];size_t olen=0;
+              snprintf(plain,sizeof(plain),"partybox:%s",settingsPin);
+              if(mbedtls_base64_encode(encoded,sizeof(encoded),&olen,(const unsigned char*)plain,strlen(plain))!=0){reply(r,"500 Internal Server Error","text/plain","Auth error");return false;}
+              snprintf(expected,sizeof(expected),"Basic %.*s",(int)olen,(const char*)encoded);memset(plain,0,sizeof(plain));
+              if(httpd_req_get_hdr_value_str(r,"Authorization",provided,sizeof(provided))!=ESP_OK || strcmp(expected,provided)){
+                httpd_resp_set_hdr(r,"WWW-Authenticate","Basic realm=\"partybox\"");reply(r,"401 Unauthorized","text/plain","Authentication required");return false;
+              }
+            }
+            if(post){
+              char origin[144],host[128],expected[144];
+              if(httpd_req_get_hdr_value_str(r,"Origin",origin,sizeof(origin))!=ESP_OK || httpd_req_get_hdr_value_str(r,"Host",host,sizeof(host))!=ESP_OK){reply(r,"403 Forbidden","text/plain","Origin denied");return false;}
+              snprintf(expected,sizeof(expected),"http://%s",host);
+              if(strcmp(origin,expected)){reply(r,"403 Forbidden","text/plain","Origin denied");return false;}
+            }
+            return true;
+          }
+          #include <esp_http_client.h>
+          #include <initializer_list>
+          #include <esp_spi_flash.h>
+          namespace XZ {
+          static const char endpoint[]="https://api.tenclass.net/xiaozhi/ota/";
+          struct Identity { char mac[18]; char uuid[37]; };
+          struct Config { char code[64], challenge[256], ws[512], token[1024], broker[256], client[256], user[512], pass[512], topic[256]; int version; bool mqtt; };
+          static bool identity(Identity &id){
+            uint8_t mac[6]; if(esp_read_mac(mac,ESP_MAC_WIFI_STA)!=ESP_OK)return false;
+            snprintf(id.mac,sizeof(id.mac),"%02x:%02x:%02x:%02x:%02x:%02x",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+            nvs_handle_t h; if(nvs_open("pb_xz",NVS_READWRITE,&h)!=ESP_OK)return false;
+            size_t len=sizeof(id.uuid); esp_err_t e=nvs_get_str(h,"uuid",id.uuid,&len);
+            if(e==ESP_ERR_NVS_NOT_FOUND){
+              uint8_t b[16]; esp_fill_random(b,sizeof(b)); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
+              snprintf(id.uuid,sizeof(id.uuid),"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+              e=nvs_set_str(h,"uuid",id.uuid); if(e==ESP_OK)e=nvs_commit(h);
+            }
+            nvs_close(h); return e==ESP_OK && strlen(id.uuid)==36;
+          }
+          static char* queryBody(const Identity &id){
+            cJSON* r=cJSON_CreateObject(); if(!r)return nullptr;
+            cJSON_AddNumberToObject(r,"version",2); cJSON_AddStringToObject(r,"language","vi-VN");
+            cJSON_AddNumberToObject(r,"flash_size",spi_flash_get_chip_size());
+            cJSON_AddNumberToObject(r,"minimum_free_heap_size",esp_get_minimum_free_heap_size());
+            cJSON_AddStringToObject(r,"mac_address",id.mac); cJSON_AddStringToObject(r,"uuid",id.uuid);
+            cJSON_AddStringToObject(r,"chip_model_name","esp32");
+            esp_chip_info_t ci{}; esp_chip_info(&ci); cJSON* chip=cJSON_AddObjectToObject(r,"chip_info");
+            cJSON_AddNumberToObject(chip,"model",ci.model); cJSON_AddNumberToObject(chip,"cores",ci.cores); cJSON_AddNumberToObject(chip,"revision",ci.revision); cJSON_AddNumberToObject(chip,"features",ci.features);
+            const esp_app_desc_t* desc=esp_ota_get_app_description(); cJSON* app=cJSON_AddObjectToObject(r,"application");
+            if(desc){char sha[65]; for(unsigned i=0;i<32;i++)snprintf(sha+i*2,3,"%02x",desc->app_elf_sha256[i]);
+              cJSON_AddStringToObject(app,"name",desc->project_name); cJSON_AddStringToObject(app,"version",desc->version); cJSON_AddStringToObject(app,"idf_version",desc->idf_ver); char compile[48]; snprintf(compile,sizeof(compile),"%sT%sZ",desc->date,desc->time); cJSON_AddStringToObject(app,"compile_time",compile); cJSON_AddStringToObject(app,"elf_sha256",sha);}
+            cJSON* partitions=cJSON_AddArrayToObject(r,"partition_table");
+            esp_partition_iterator_t it=esp_partition_find(ESP_PARTITION_TYPE_ANY,ESP_PARTITION_SUBTYPE_ANY,nullptr);
+            while(it){const esp_partition_t* p=esp_partition_get(it); cJSON* entry=cJSON_CreateObject(); if(entry){cJSON_AddStringToObject(entry,"label",p->label); cJSON_AddNumberToObject(entry,"type",p->type); cJSON_AddNumberToObject(entry,"subtype",p->subtype); cJSON_AddNumberToObject(entry,"address",p->address); cJSON_AddNumberToObject(entry,"size",p->size); cJSON_AddItemToArray(partitions,entry);} it=esp_partition_next(it);}
+            const esp_partition_t* running=esp_ota_get_running_partition(); cJSON* ota=cJSON_AddObjectToObject(r,"ota"); if(running)cJSON_AddStringToObject(ota,"label",running->label);
+            cJSON* board=cJSON_AddObjectToObject(r,"board"); cJSON_AddStringToObject(board,"type","partybox-esp32"); cJSON_AddStringToObject(board,"name","PARTYBOX AI"); cJSON_AddStringToObject(board,"mac",id.mac);
+            cJSON* proto=cJSON_AddObjectToObject(r,"protocol"); cJSON* features=cJSON_AddObjectToObject(proto,"features");
+            for(const char* f: {"mcp","mcp_20260728","udp_probe","aec","glyph_push"})cJSON_AddBoolToObject(features,f,false);
+            char* text=cJSON_PrintUnformatted(r); cJSON_Delete(r); return text;
+          }
+          struct Response { char data[8193]; size_t n; bool overflow; int error; };
+          static esp_err_t httpEvent(esp_http_client_event_t* e){
+            if(e->event_id==HTTP_EVENT_ON_DATA){auto* r=static_cast<Response*>(e->user_data); if(!r || e->data_len<0)return ESP_FAIL;
+              if((size_t)e->data_len>sizeof(r->data)-1-r->n){r->overflow=true;return ESP_FAIL;}
+              memcpy(r->data+r->n,e->data,e->data_len); r->n+=e->data_len;r->data[r->n]=0;}
+            return ESP_OK;
+          }
+          static int request(const Identity &id,const char* body,Response &r,bool activate){
+            esp_http_client_config_t cfg{}; cfg.url=activate?"https://api.tenclass.net/xiaozhi/ota/activate":endpoint;
+            cfg.crt_bundle_attach=esp_crt_bundle_attach; cfg.timeout_ms=15000; cfg.disable_auto_redirect=true; cfg.event_handler=httpEvent; cfg.user_data=&r;
+            esp_http_client_handle_t h=esp_http_client_init(&cfg); if(!h){r.error=ESP_ERR_NO_MEM;return -1;}
+            esp_http_client_set_method(h,HTTP_METHOD_POST); esp_http_client_set_header(h,"Content-Type","application/json");
+            esp_http_client_set_header(h,"Device-Id",id.mac);esp_http_client_set_header(h,"Client-Id",id.uuid);
+            esp_http_client_set_header(h,"Activation-Version","1");esp_http_client_set_header(h,"User-Agent","partybox-esp32/1.0.0");esp_http_client_set_header(h,"Accept-Language","vi-VN");
+            esp_http_client_set_post_field(h,body,strlen(body));
+            esp_err_t err=esp_http_client_perform(h);r.error=r.overflow?ESP_ERR_INVALID_SIZE:err;
+            int status=err==ESP_OK && !r.overflow?esp_http_client_get_status_code(h):-1;
+            esp_http_client_cleanup(h);return status;
+          }
+          static bool copyField(cJSON* object,const char* key,char* dst,size_t cap){
+            cJSON* v=cJSON_GetObjectItemCaseSensitive(object,key); if(!v)return true;
+            if(!cJSON_IsString(v)||!v->valuestring||strlen(v->valuestring)>=cap)return false;
+            strcpy(dst,v->valuestring);return true;
+          }
+          static bool parse(const char* text,Config &c){
+            cJSON* r=cJSON_Parse(text);if(!r)return false; memset(&c,0,sizeof(c));c.version=1;
+            cJSON* a=cJSON_GetObjectItemCaseSensitive(r,"activation"),*w=cJSON_GetObjectItemCaseSensitive(r,"websocket"),*m=cJSON_GetObjectItemCaseSensitive(r,"mqtt");
+            bool valid=cJSON_IsObject(r)&&copyField(a,"code",c.code,sizeof(c.code))&&copyField(a,"challenge",c.challenge,sizeof(c.challenge))&&copyField(w,"url",c.ws,sizeof(c.ws))&&copyField(w,"token",c.token,sizeof(c.token));
+            cJSON* ver=cJSON_GetObjectItemCaseSensitive(w,"version"); if(cJSON_IsNumber(ver))c.version=ver->valueint;
+            c.mqtt=(m!=nullptr); if(c.mqtt)valid=valid&&cJSON_IsObject(m)&&copyField(m,"endpoint",c.broker,sizeof(c.broker))&&copyField(m,"client_id",c.client,sizeof(c.client))&&copyField(m,"username",c.user,sizeof(c.user))&&copyField(m,"password",c.pass,sizeof(c.pass))&&copyField(m,"publish_topic",c.topic,sizeof(c.topic));
+            cJSON_Delete(r);return valid;
+          }
+
+          } // XZ
+          static std::atomic<bool> regBusy{false};
+          static std::atomic<int> regDiag{0},regDetail{0};
+          static std::atomic<int> regHttp{0},activateHttp{0},regState{0}; // 0 idle,1 working,2 code,3 config,4 error
+          static portMUX_TYPE regMux=portMUX_INITIALIZER_UNLOCKED;
+          static char activationCode[64]{},transportName[16]{};
+          static XZ::Config* sessionConfig=nullptr;
+          static XZ::Identity sessionDevice{};
+          static bool clockReady(){
+            if(time(nullptr)>1700000000)return true;
+            // Try independent NTP hosts; do not weaken certificate verification.
+            static const char* hosts[]={"pool.ntp.org","time.google.com","time.cloudflare.com"};
+            for(const char* host:hosts){
+              if(sntp_enabled())sntp_stop();
+              sntp_setoperatingmode(SNTP_OPMODE_POLL);sntp_setservername(0,(char*)host);sntp_init();
+              for(int i=0;i<50;++i){if(time(nullptr)>1700000000)return true;delay(200);}
+            }
+            return time(nullptr)>1700000000;
+          }
+          static void setPublic(const XZ::Config& c){
+            portENTER_CRITICAL(&regMux);
+            snprintf(activationCode,sizeof(activationCode),"%s",c.code);
+            snprintf(transportName,sizeof(transportName),"%s",c.mqtt?"MQTT":c.ws[0]?"WebSocket":"unknown");
+            portEXIT_CRITICAL(&regMux);
+          }
+          static void regTask(void* arg){
+            bool activate=(uintptr_t)arg!=0;
+            regState=1;regHttp=0;activateHttp=0;regDiag=1;regDetail=0;
+            XZ::Identity id{};
+            auto* r=(XZ::Response*)calloc(1,sizeof(XZ::Response));
+            auto* c=(XZ::Config*)calloc(1,sizeof(XZ::Config));
+            char* body=nullptr;
+            bool ok=false;
+            if(!r||!c){regDiag=10;}
+            else {
+              regDiag=2;
+              if(!clockReady()){regDiag=11;}
+              else {
+                regDiag=3;
+                if(!XZ::identity(id)){regDiag=12;}
+                else {
+                  if(activate){regDiag=4;activateHttp=XZ::request(id,"{}",*r,true);memset(r,0,sizeof(*r));}
+                  body=XZ::queryBody(id);
+                  if(!body){regDiag=13;}
+                  else {
+                    regDiag=5;regHttp=XZ::request(id,body,*r,false);regDetail=r->error;
+                    if(regHttp<0){regDiag=14;}
+                    else if(regHttp!=200){regDiag=15;}
+                    else if(!XZ::parse(r->data,*c)){regDiag=16;}
+                    else {ok=true;regDiag=6;}
+                  }
+                }
+              }
+            }
+            if(ok){setPublic(*c);int next=(c->code[0]||c->challenge[0])?2:(c->mqtt||c->ws[0])?3:4;
+              if(sessionConfig){memset(sessionConfig,0,sizeof(*sessionConfig));free(sessionConfig);sessionConfig=nullptr;}
+              if(next==3){sessionConfig=c;c=nullptr;sessionDevice=id;}if(next==4)regDiag=17;regState=next;
+            }
+            else regState=4;
+            if(body)cJSON_free(body);
+            if(c){memset(c,0,sizeof(*c));free(c);}
+            if(r){memset(r,0,sizeof(*r));free(r);}
+            regBusy=false;vTaskDelete(nullptr);
+          }
+          static bool startRegistration(bool activate){
+            bool expected=false;
+            // Keep registration and Bluetooth initialisation separate for this candidate.
+            if(PB::phase.load()!=PB::Off||PB::action.load()!=PB::None||!regBusy.compare_exchange_strong(expected,true))return false;
+            if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<90000){regBusy=false;return false;}
+            if(xTaskCreate(regTask,"pb_xiaozhi",8192,(void*)(uintptr_t)activate,2,nullptr)!=pdPASS){regBusy=false;return false;}
+            return true;
+          }
+          // One-turn manual Xiaozhi conversation. Network and codec work never runs in BT callback.
+          namespace AI {
+          struct Msg { int kind; size_t n; char* data; };
+          static QueueHandle_t messages=nullptr;
+          static std::atomic<bool> busy{false}, finish{false}, cancel{false}, netUp{false}, netLost{false};
+          static std::atomic<int> stage{0}, error{0}; // idle, connecting, listening, waiting, speaking, done, error
+          static std::atomic<bool> capture{false}, micFault{false};
+          static std::atomic<int> level{0};
+          struct Frame { int16_t pcm[960]; };
+          static QueueHandle_t micFrames=nullptr;
+          static std::atomic<bool> micOverrun{false};
+          static XZ::Config*& config=sessionConfig; // RAM only; never expose credentials on web
+          static XZ::Identity& device=sessionDevice;
+          static portMUX_TYPE textMux=portMUX_INITIALIZER_UNLOCKED;
+          static char transcript[256]{}, answer[256]{};
+          static void publicText(char* out,const char* value){
+            if(!value)return;
+            size_t n=strlen(value);if(n>255){n=255;while(n && ((unsigned char)value[n]&0xc0)==0x80)--n;}
+            portENTER_CRITICAL(&textMux);memcpy(out,value,n);out[n]=0;portEXIT_CRITICAL(&textMux);
+          }
+          static const char* str(cJSON* root,const char* k){cJSON* v=cJSON_GetObjectItemCaseSensitive(root,k);return cJSON_IsString(v)?v->valuestring:"";}
+          static int number(cJSON* root,const char* k,int fallback){cJSON* v=cJSON_GetObjectItemCaseSensitive(root,k);return cJSON_IsNumber(v)?v->valueint:fallback;}
+          static void queueMsg(int kind,const char* data,size_t n){
+            if(!messages||!data||!n||n>4096)return;
+            char* copy=(char*)malloc(n+1);if(!copy){netLost=true;return;}
+            memcpy(copy,data,n);copy[n]=0;Msg m{kind,n,copy};
+            if(xQueueSend(messages,&m,0)!=pdTRUE){free(copy);netLost=true;}
+          }
+          // IDF may deliver one WebSocket message over several callbacks.
+          struct Fragment { char data[4097]; int total=0, received=0, kind=0; };
+          static Fragment wsFrag,mqFrag;
+          static void append(Fragment& f,int kind,const char* data,int len,int off,int total){
+            if(off==0){f.total=total;f.received=0;f.kind=kind;}
+            if(total<=0||total>4096||off!=f.received||total!=f.total||len<0||len>total-off||!data){netLost=true;return;}
+            memcpy(f.data+off,data,len);f.received+=len;
+            if(f.received==f.total){queueMsg(f.kind,f.data,f.received);f.received=f.total=0;}
+          }
+          static void wsEvent(void*,esp_event_base_t,int32_t event,void* ptr){
+            if(event==WEBSOCKET_EVENT_CONNECTED)netUp=true;
+            else if(event==WEBSOCKET_EVENT_DISCONNECTED||event==WEBSOCKET_EVENT_ERROR)netLost=true;
+            else if(event==WEBSOCKET_EVENT_DATA){
+              auto* d=(esp_websocket_event_data_t*)ptr;if(!d)return;
+              if(d->op_code==1||d->op_code==2||(d->op_code==0&&wsFrag.total>0))append(wsFrag,d->op_code==2?2:1,d->data_ptr,d->data_len,d->payload_offset,d->payload_len);
+            }
+          }
+          static void mqEvent(void*,esp_event_base_t,int32_t event,void* ptr){
+            auto* d=(esp_mqtt_event_handle_t)ptr;
+            if(event==MQTT_EVENT_CONNECTED)netUp=true;
+            else if(event==MQTT_EVENT_DISCONNECTED||event==MQTT_EVENT_ERROR)netLost=true;
+            else if(event==MQTT_EVENT_DATA&&d)append(mqFrag,1,d->data,d->data_len,d->current_data_offset,d->total_data_len);
+          }
+          static const char trustRoots[]=R"PBCA(-----BEGIN CERTIFICATE-----
+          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
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw
+          CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg
+          R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00
+          MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT
+          ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw
+          EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW
+          +1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9
+          ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T
+          AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI
+          zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW
+          tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1
+          /q4AaOeMSQ+2b1tbFfLn
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh
+          MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+          d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH
+          MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT
+          MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+          b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG
+          9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI
+          2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx
+          1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ
+          q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz
+          tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ
+          vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP
+          BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV
+          5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY
+          1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4
+          NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG
+          Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91
+          8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe
+          pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl
+          MrY=
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          MIIDrzCCApegAwIBAgIQCDvgVpBCRrGhdWrJWZHHSjANBgkqhkiG9w0BAQUFADBh
+          MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+          d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBD
+          QTAeFw0wNjExMTAwMDAwMDBaFw0zMTExMTAwMDAwMDBaMGExCzAJBgNVBAYTAlVT
+          MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+          b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IENBMIIBIjANBgkqhkiG
+          9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4jvhEXLeqKTTo1eqUKKPC3eQyaKl7hLOllsB
+          CSDMAZOnTjC3U/dDxGkAV53ijSLdhwZAAIEJzs4bg7/fzTtxRuLWZscFs3YnFo97
+          nh6Vfe63SKMI2tavegw5BmV/Sl0fvBf4q77uKNd0f3p4mVmFaG5cIzJLv07A6Fpt
+          43C/dxC//AH2hdmoRBBYMql1GNXRor5H4idq9Joz+EkIYIvUX7Q6hL+hqkpMfT7P
+          T19sdl6gSzeRntwi5m3OFBqOasv+zbMUZBfHWymeMr/y7vrTC0LUq7dBMtoM1O/4
+          gdW7jVg/tRvoSSiicNoxBN33shbyTApOB6jtSj1etX+jkMOvJwIDAQABo2MwYTAO
+          BgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUA95QNVbR
+          TLtm8KPiGxvDl7I90VUwHwYDVR0jBBgwFoAUA95QNVbRTLtm8KPiGxvDl7I90VUw
+          DQYJKoZIhvcNAQEFBQADggEBAMucN6pIExIK+t1EnE9SsPTfrgT1eXkIoyQY/Esr
+          hMAtudXH/vTBH1jLuG2cenTnmCmrEbXjcKChzUyImZOMkXDiqw8cvpOp/2PV5Adg
+          06O/nVsJ8dWO41P0jmP6P6fbtGbfYmbW0W5BjfIttep3Sp+dWOIrWcBAI+0tKIJF
+          PnlUkiaY4IBIqDfv8NZ5YBberOgOzW6sRBc4L0na4UU+Krk2U886UAb3LujEV0ls
+          YSEY1QSteDwsOoBrp+uvFRTp2InBuThs4pFsiv9kuXclVzDAGySj4dzp30d8tbQk
+          CAUw7C29C79Fv1C5qfPrmAESrciIxpg0X40KPMbp1ZWVbd4=
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          MIIDdTCCAl2gAwIBAgILBAAAAAABFUtaw5QwDQYJKoZIhvcNAQEFBQAwVzELMAkG
+          A1UEBhMCQkUxGTAXBgNVBAoTEEdsb2JhbFNpZ24gbnYtc2ExEDAOBgNVBAsTB1Jv
+          b3QgQ0ExGzAZBgNVBAMTEkdsb2JhbFNpZ24gUm9vdCBDQTAeFw05ODA5MDExMjAw
+          MDBaFw0yODAxMjgxMjAwMDBaMFcxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9i
+          YWxTaWduIG52LXNhMRAwDgYDVQQLEwdSb290IENBMRswGQYDVQQDExJHbG9iYWxT
+          aWduIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDaDuaZ
+          jc6j40+Kfvvxi4Mla+pIH/EqsLmVEQS98GPR4mdmzxzdzxtIK+6NiY6arymAZavp
+          xy0Sy6scTHAHoT0KMM0VjU/43dSMUBUc71DuxC73/OlS8pF94G3VNTCOXkNz8kHp
+          1Wrjsok6Vjk4bwY8iGlbKk3Fp1S4bInMm/k8yuX9ifUSPJJ4ltbcdG6TRGHRjcdG
+          snUOhugZitVtbNV4FpWi6cgKOOvyJBNPc1STE4U6G7weNLWLBYy5d4ux2x8gkasJ
+          U26Qzns3dLlwR5EiUWMWea6xrkEmCMgZK9FGqkjWZCrXgzT/LCrBbBlDSgeF59N8
+          9iFo7+ryUp9/k5DPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8E
+          BTADAQH/MB0GA1UdDgQWBBRge2YaRQ2XyolQL30EzTSo//z9SzANBgkqhkiG9w0B
+          AQUFAAOCAQEA1nPnfE920I2/7LqivjTFKDK1fPxsnCwrvQmeU79rXqoRSLblCKOz
+          yj1hTdNGCbM+w6DjY1Ub8rrvrTnhQ7k4o+YviiY776BQVvnGCv04zcQLcFGUl5gE
+          38NflNUVyRRBnMRddWQVDf9VMOyGj/8N7yy5Y0b2qvzfvGn9LhJIZJrglfCm7ymP
+          AbEVtQwdpf5pLGkkeB6zpxxxYu7KyJesF12KwvhHhm4qxFYxldBniYUr+WymXUad
+          DKqC5JlR3XC321Y9YeRq4VzW9v493kHMB65jUr9TU/Qr6cf9tveCX4XSQRjbgbME
+          HMUfpIBvFSDJ3gyICh3WZlXi/EjJKSZp4A==
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          MIIDXzCCAkegAwIBAgILBAAAAAABIVhTCKIwDQYJKoZIhvcNAQELBQAwTDEgMB4G
+          A1UECxMXR2xvYmFsU2lnbiBSb290IENBIC0gUjMxEzARBgNVBAoTCkdsb2JhbFNp
+          Z24xEzARBgNVBAMTCkdsb2JhbFNpZ24wHhcNMDkwMzE4MTAwMDAwWhcNMjkwMzE4
+          MTAwMDAwWjBMMSAwHgYDVQQLExdHbG9iYWxTaWduIFJvb3QgQ0EgLSBSMzETMBEG
+          A1UEChMKR2xvYmFsU2lnbjETMBEGA1UEAxMKR2xvYmFsU2lnbjCCASIwDQYJKoZI
+          hvcNAQEBBQADggEPADCCAQoCggEBAMwldpB5BngiFvXAg7aEyiie/QV2EcWtiHL8
+          RgJDx7KKnQRfJMsuS+FggkbhUqsMgUdwbN1k0ev1LKMPgj0MK66X17YUhhB5uzsT
+          gHeMCOFJ0mpiLx9e+pZo34knlTifBtc+ycsmWQ1z3rDI6SYOgxXG71uL0gRgykmm
+          KPZpO/bLyCiR5Z2KYVc3rHQU3HTgOu5yLy6c+9C7v/U9AOEGM+iCK65TpjoWc4zd
+          QQ4gOsC0p6Hpsk+QLjJg6VfLuQSSaGjlOCZgdbKfd/+RFO+uIEn8rUAVSNECMWEZ
+          XriX7613t2Saer9fwRPvm2L7DWzgVGkWqQPabumDk3F2xmmFghcCAwEAAaNCMEAw
+          DgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFI/wS3+o
+          LkUkrk1Q+mOai97i3Ru8MA0GCSqGSIb3DQEBCwUAA4IBAQBLQNvAUKr+yAzv95ZU
+          RUm7lgAJQayzE4aGKAczymvmdLm6AC2upArT9fHxD4q/c2dKg8dEe3jgr25sbwMp
+          jjM5RcOO5LlXbKr8EpbsU8Yt5CRsuZRj+9xTaGdWPoO4zzUhw8lo/s7awlOqzJCK
+          6fBdRoyV3XpYKBovHd7NADdBj+1EbddTKJd+82cEHhXXipa0095MJ6RMG3NzdvQX
+          mcIfeg7jLQitChws/zyrVQ4PkX4268NXSb7hLi18YIvDQVETI53O9zJrlAGomecs
+          Mx86OyXShkDOOyyGeMlhLxS67ttVb9+E7gUJTb0o2HLO02JQZR7rkpeDMdmztcpH
+          WD9f
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF
+          ADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6
+          b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL
+          MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv
+          b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj
+          ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM
+          9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw
+          IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6
+          VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L
+          93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm
+          jgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
+          AYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA
+          A4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI
+          U5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs
+          N+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv
+          o/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU
+          5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy
+          rqXRfboQnoZsG4q5WTP468SQvvG5
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          MIIF3jCCA8agAwIBAgIQAf1tMPyjylGoG7xkDjUDLTANBgkqhkiG9w0BAQwFADCB
+          iDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0pl
+          cnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNV
+          BAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTAw
+          MjAxMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjCBiDELMAkGA1UEBhMCVVMxEzARBgNV
+          BAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVU
+          aGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2Vy
+          dGlmaWNhdGlvbiBBdXRob3JpdHkwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIK
+          AoICAQCAEmUXNg7D2wiz0KxXDXbtzSfTTK1Qg2HiqiBNCS1kCdzOiZ/MPans9s/B
+          3PHTsdZ7NygRK0faOca8Ohm0X6a9fZ2jY0K2dvKpOyuR+OJv0OwWIJAJPuLodMkY
+          tJHUYmTbf6MG8YgYapAiPLz+E/CHFHv25B+O1ORRxhFnRghRy4YUVD+8M/5+bJz/
+          Fp0YvVGONaanZshyZ9shZrHUm3gDwFA66Mzw3LyeTP6vBZY1H1dat//O+T23LLb2
+          VN3I5xI6Ta5MirdcmrS3ID3KfyI0rn47aGYBROcBTkZTmzNg95S+UzeQc0PzMsNT
+          79uq/nROacdrjGCT3sTHDN/hMq7MkztReJVni+49Vv4M0GkPGw/zJSZrM233bkf6
+          c0Plfg6lZrEpfDKEY1WJxA3Bk1QwGROs0303p+tdOmw1XNtB1xLaqUkL39iAigmT
+          Yo61Zs8liM2EuLE/pDkP2QKe6xJMlXzzawWpXhaDzLhn4ugTncxbgtNMs+1b/97l
+          c6wjOy0AvzVVdAlJ2ElYGn+SNuZRkg7zJn0cTRe8yexDJtC/QV9AqURE9JnnV4ee
+          UB9XVKg+/XRjL7FQZQnmWEIuQxpMtPAlR1n6BB6T1CZGSlCBst6+eLf8ZxXhyVeE
+          Hg9j1uliutZfVS7qXMYoCAQlObgOK6nyTJccBz8NUvXt7y+CDwIDAQABo0IwQDAd
+          BgNVHQ4EFgQUU3m/WqorSs9UgOHYm8Cd8rIDZsswDgYDVR0PAQH/BAQDAgEGMA8G
+          A1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAFzUfA3P9wF9QZllDHPF
+          Up/L+M+ZBn8b2kMVn54CVVeWFPFSPCeHlCjtHzoBN6J2/FNQwISbxmtOuowhT6KO
+          VWKR82kV2LyI48SqC/3vqOlLVSoGIG1VeCkZ7l8wXEskEVX/JJpuXior7gtNn3/3
+          ATiUFJVDBwn7YKnuHKsSjKCaXqeYalltiz8I+8jRRa8YFWSQEg9zKC7F4iRO/Fjs
+          8PRF/iKz6y+O0tlFYQXBl2+odnKPi4w2r78NBc5xjeambx9spnFixdjQg3IM8WcR
+          iQycE0xyNN+81XHfqnHd4blsjDwSXWXavVcStkNr/+XeTWYRUc+ZruwXtuhxkYze
+          Sf7dNXGiFSeUHM9h4ya7b6NnJSFd5t0dCy5oGzuCr+yDZ4XUmFF0sbmZgIn/f3gZ
+          XHlKYC6SQK5MNyosycdiyA5d9zZbyuAlJQG03RoHnHcAP9Dc1ew91Pq7P8yF1m9/
+          qS3fuQL39ZeatTXaw2ewh0qpKJ4jjv9cJ2vhsE/zB+4ALtRZh8tSQZXq9EfX7mRB
+          VXyNWQKV3WKdwrnuWih0hKWbt5DHDAff9Yk2dDLWKMGwsAvgnEzDHNb842m1R0aB
+          L6KCq9NjRHDEjf8tM7qtj3u1cIiuPhnPQCjY/MiQu12ZIvVS5ljFH4gxQ+6IHdfG
+          jjxDah2nGN59PRbxYvnKkKj9
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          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
+          bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c
+          -----END CERTIFICATE-----
+          )PBCA";
+          struct Session {
+            esp_websocket_client_handle_t ws=nullptr;esp_mqtt_client_handle_t mq=nullptr;
+            int udp=-1, version=1, rate=24000, frame=60;
+            char sid[128]{},host[256]{},headers[1400]{},uri[300]{};
+            uint8_t key[16]{},nonce[16]{};uint32_t seq=0,remoteSeq=0;int port=0;
+            bool hello=false, tts=false, done=false, played=false;uint32_t doneAt=0;
+          };
+          static bool hex16(const char* s,uint8_t* b){
+            if(strlen(s)!=32)return false;
+            for(int i=0;i<16;i++){int h=0,l=0;char a=s[2*i],c=s[2*i+1];
+              if(a>='0'&&a<='9')h=a-'0';else if(a>='a'&&a<='f')h=a-'a'+10;else if(a>='A'&&a<='F')h=a-'A'+10;else return false;
+              if(c>='0'&&c<='9')l=c-'0';else if(c>='a'&&c<='f')l=c-'a'+10;else if(c>='A'&&c<='F')l=c-'A'+10;else return false;
+              b[i]=(uint8_t)(h*16+l);
+            }return true;
+          }
+          static bool sendText(Session& s,const char* text){
+            if(s.mq)return esp_mqtt_client_publish(s.mq,config->topic,text,strlen(text),0,0)>=0;
+            return s.ws&&esp_websocket_client_send_text(s.ws,text,strlen(text),pdMS_TO_TICKS(1500))==(int)strlen(text);
+          }
+          static bool sendState(Session& s,const char* type,const char* state){
+            cJSON* r=cJSON_CreateObject();if(!r)return false;
+            cJSON_AddStringToObject(r,"session_id",s.sid);cJSON_AddStringToObject(r,"type",type);
+            if(state)cJSON_AddStringToObject(r,"state",state);
+            if(state&&!strcmp(state,"start"))cJSON_AddStringToObject(r,"mode","manual");
+            char* text=cJSON_PrintUnformatted(r);cJSON_Delete(r);bool ok=text&&sendText(s,text);if(text)cJSON_free(text);return ok;
+          }
+          static bool connectControl(Session& s){
+            if(config->mqtt){
+              if(!config->broker[0]||!config->topic[0]||!config->client[0]||strpbrk(config->broker,"/\r\n"))return false;
+              int n=snprintf(s.uri,sizeof(s.uri),"mqtts://%s",config->broker);if(n<0||n>=(int)sizeof(s.uri))return false;
+              esp_mqtt_client_config_t c{};c.uri=s.uri;c.client_id=config->client;c.username=config->user;c.password=config->pass;c.cert_pem=trustRoots;c.keepalive=240;c.disable_auto_reconnect=true;
+              s.mq=esp_mqtt_client_init(&c);if(!s.mq)return false;
+              if(esp_mqtt_client_register_event(s.mq,(esp_mqtt_event_id_t)ESP_EVENT_ANY_ID,mqEvent,nullptr)!=ESP_OK||esp_mqtt_client_start(s.mq)!=ESP_OK)return false;
+              s.version=3;
+            }else{
+              if(strncmp(config->ws,"wss://",6)||config->version<1||config->version>3||strpbrk(config->token,"\r\n"))return false;
+              s.version=config->version;
+              int n=snprintf(s.headers,sizeof(s.headers),"Protocol-Version: %d\r\nDevice-Id: %s\r\nClient-Id: %s\r\n",s.version,device.mac,device.uuid);
+              if(n<0||n>=(int)sizeof(s.headers))return false;
+              if(config->token[0]){int a=snprintf(s.headers+n,sizeof(s.headers)-n,"Authorization: %s%s\r\n",strchr(config->token,' ')?"":"Bearer ",config->token);if(a<0||a>=(int)(sizeof(s.headers)-n))return false;}
+              esp_websocket_client_config_t c{};c.uri=config->ws;c.cert_pem=trustRoots;c.headers=s.headers;c.disable_auto_reconnect=true;
+              s.ws=esp_websocket_client_init(&c);if(!s.ws)return false;
+              if(esp_websocket_register_events(s.ws,WEBSOCKET_EVENT_ANY,wsEvent,nullptr)!=ESP_OK||esp_websocket_client_start(s.ws)!=ESP_OK)return false;
+            }
+            uint32_t t=millis();while(!netUp&&!netLost&&!cancel&&millis()-t<12000)delay(30);
+            if(!netUp||netLost||cancel)return false;
+            // Official reference receives MQTT downlink from its broker; no guessed topic.
+            char hello[512];snprintf(hello,sizeof(hello),"{\"type\":\"hello\",\"version\":%d,\"transport\":\"%s\",\"features\":{\"mcp\":false,\"aec\":false,\"udp_probe\":false,\"glyph_push\":false},\"audio_params\":{\"format\":\"opus\",\"sample_rate\":16000,\"channels\":1,\"frame_duration\":60}}",s.version,s.mq?"udp":"websocket");
+            return sendText(s,hello);
+          }
+          static bool json(Session& s,const char* data){
+            cJSON* r=cJSON_Parse(data);if(!r)return false;const char* type=str(r,"type");bool ok=true;
+            if(!strcmp(type,"hello")&&!s.hello){
+              const char* sid=str(r,"session_id");auto* ap=cJSON_GetObjectItemCaseSensitive(r,"audio_params");
+              s.rate=number(ap,"sample_rate",24000);s.frame=number(ap,"frame_duration",60);
+              ok=*sid&&strlen(sid)<sizeof(s.sid)&&!strcmp(str(r,"transport"),s.mq?"udp":"websocket")&&(s.rate==16000||s.rate==24000||s.rate==48000)&&s.frame>0&&s.frame<=120;
+              if(ok){strcpy(s.sid,sid);if(s.mq){auto* u=cJSON_GetObjectItemCaseSensitive(r,"udp");const char* host=str(u,"server");s.port=number(u,"port",0);
+                auto* feat=cJSON_GetObjectItemCaseSensitive(r,"features");ok=*host&&strlen(host)<sizeof(s.host)&&s.port>0&&s.port<=65535&&hex16(str(u,"key"),s.key)&&hex16(str(u,"nonce"),s.nonce)&&!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(feat,"udp_probe"));if(ok)strcpy(s.host,host);}}
+              s.hello=ok;
+            }else if(!strcmp(type,"stt"))publicText(transcript,str(r,"text"));
+            else if(!strcmp(type,"tts")){
+              const char* st=str(r,"state");if(!strcmp(st,"start")){s.tts=true;capture=false;stage=4;}
+              else if(!strcmp(st,"sentence_start"))publicText(answer,str(r,"text"));
+              else if(!strcmp(st,"stop")){s.done=true;s.doneAt=millis();s.tts=false;capture=false;}
+            }else if(!strcmp(type,"goodbye")){s.done=true;s.doneAt=millis();capture=false;}
+            cJSON_Delete(r);return ok;
+          }
+          static bool openUdp(Session& s){
+            char port[8];snprintf(port,sizeof(port),"%d",s.port);addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_DGRAM;addrinfo* a=nullptr;
+            if(getaddrinfo(s.host,port,&hints,&a)!=0||!a)return false;
+            s.udp=socket(a->ai_family,a->ai_socktype,a->ai_protocol);bool ok=s.udp>=0&&connect(s.udp,a->ai_addr,a->ai_addrlen)==0;freeaddrinfo(a);return ok;
+          }
+          static void put16(uint8_t* d,uint16_t n){d[0]=n>>8;d[1]=n;}
+          static void put32(uint8_t* d,uint32_t n){d[0]=n>>24;d[1]=n>>16;d[2]=n>>8;d[3]=n;}
+          static unsigned get16(const uint8_t* d){return ((unsigned)d[0]<<8)|d[1];}
+          static uint32_t get32(const uint8_t* d){return ((uint32_t)d[0]<<24)|((uint32_t)d[1]<<16)|((uint32_t)d[2]<<8)|d[3];}
+          static bool crypt(Session& s,const uint8_t* iv,const uint8_t* in,uint8_t* out,size_t n){
+            mbedtls_aes_context a;mbedtls_aes_init(&a);uint8_t ctr[16],stream[16]{};size_t offset=0;memcpy(ctr,iv,16);
+            bool ok=mbedtls_aes_setkey_enc(&a,s.key,128)==0&&mbedtls_aes_crypt_ctr(&a,n,&offset,ctr,stream,in,out)==0;mbedtls_aes_free(&a);return ok;
+          }
+          static bool sendAudio(Session& s,const uint8_t* data,int n){
+            uint8_t packet[1300]{};if(n<=0||n>1275)return false;
+            size_t h=0;
+            if(s.mq){h=16;memcpy(packet,s.nonce,h);put16(packet+2,n);put32(packet+8,millis());put32(packet+12,++s.seq);if(!crypt(s,packet,data,packet+h,n))return false;return send(s.udp,packet,n+h,0)==(int)(n+h);}
+            if(s.version==2){h=16;put16(packet,2);put32(packet+8,millis());put32(packet+12,n);}
+            else if(s.version==3){h=4;put16(packet+2,n);}
+            memcpy(packet+h,data,n);return esp_websocket_client_send_bin(s.ws,(const char*)packet,n+h,pdMS_TO_TICKS(1500))==(int)(n+h);
+          }
+          static bool playPacket(Session& s,OpusDecoder* dec,int16_t* pcm,const uint8_t* data,size_t n,bool udp){
+            uint8_t plain[1275];size_t h=0;
+            if(udp){if(n<16||data[0]!=1||get16(data+2)!=n-16||n-16>sizeof(plain))return true;uint32_t seq=get32(data+12);if(seq<=s.remoteSeq)return true;
+              if(!crypt(s,data,data+16,plain,n-16))return false;
+              s.remoteSeq=seq;data=plain;n-=16;
+            }else if(s.version==2){h=16;if(n<h||get16(data)!=2||get16(data+2)!=0||get32(data+12)!=n-h)return false;}
+            else if(s.version==3){h=4;if(n<h||data[0]!=0||get16(data+2)!=n-h)return false;}
+            if(n<=h||n-h>1275)return false;
+            int count=opus_decode(dec,data+h,n-h,pcm,s.rate*120/1000,0);if(count<0)return false;
+            capture=false;stage=4;s.tts=true;s.played=true;
+            for(int i=0;i<count;i++){uint32_t t=millis();while(!PB::pushVoice(pcm[i])){if(cancel||netLost||PB::phase!=PB::Playing||millis()-t>800)return false;delay(2);}}
+            return true;
+          }
+          static void close(Session& s){
+            if(s.udp>=0){::close(s.udp);s.udp=-1;}
+            if(s.ws){esp_websocket_client_stop(s.ws);esp_websocket_client_destroy(s.ws);s.ws=nullptr;}
+            if(s.mq){esp_mqtt_client_stop(s.mq);esp_mqtt_client_destroy(s.mq);s.mq=nullptr;}
+          }
+          static void task(void*){
+            int e=0;auto* s=new(std::nothrow) Session{};OpusEncoder* enc=nullptr;OpusDecoder* dec=nullptr;int16_t* pcm=nullptr;Frame* f=nullptr;Msg m{};
+            bool sentStop=false,success=false;uint32_t t=0,last=0;int oe=0;
+            netUp=false;netLost=false;wsFrag.total=mqFrag.total=0;stage=1;error=0;
+            messages=xQueueCreate(10,sizeof(Msg));if(micFrames)xQueueReset(micFrames);
+            do {
+              if(!s||!messages||!micFrames){e=1;break;}
+              if(!connectControl(*s)){e=2;break;}
+              t=millis();while(!s->hello&&!netLost&&!cancel&&millis()-t<12000){if(xQueueReceive(messages,&m,pdMS_TO_TICKS(40))==pdTRUE){bool ok=m.kind!=1||json(*s,m.data);free(m.data);if(!ok){netLost=true;break;}}}
+              if(!s->hello||netLost||cancel){e=3;break;}
+              if(s->mq&&!openUdp(*s)){e=4;break;}
+              enc=opus_encoder_create(16000,1,OPUS_APPLICATION_VOIP,&oe);dec=opus_decoder_create(s->rate,1,&oe);
+              pcm=(int16_t*)malloc(s->rate*120/1000*sizeof(int16_t));f=(Frame*)malloc(sizeof(Frame));
+              if(!enc||!dec||!pcm||!f){e=5;break;}
+              opus_encoder_ctl(enc,OPUS_SET_BITRATE(16000));opus_encoder_ctl(enc,OPUS_SET_COMPLEXITY(2));
+              PB::voiceRate=s->rate;PB::voiceHead=0;PB::voiceTail=0;PB::voiceEpoch.fetch_add(1);PB::mediaReady=false;PB::action=PB::Voice;
+              t=millis();while(!PB::mediaReady&&!cancel&&millis()-t<8000)delay(20);
+              if(!PB::mediaReady||cancel||!sendState(*s,"listen","start")){e=6;break;}
+              micOverrun=false;capture=true;stage=2;t=last=millis();
+              while(!cancel&&!netLost&&!micFault&&PB::phase==PB::Playing&&millis()-last<40000){
+                while(xQueueReceive(messages,&m,0)==pdTRUE){bool ok=m.kind==1?json(*s,m.data):playPacket(*s,dec,pcm,(uint8_t*)m.data,m.n,false);free(m.data);last=millis();if(!ok){netLost=true;break;}}
+                if(s->udp>=0){uint8_t udp[1300];for(int i=0;i<4;i++){int n=recv(s->udp,udp,sizeof(udp),MSG_DONTWAIT);if(n<=0)break;if(!playPacket(*s,dec,pcm,udp,n,true)){netLost=true;break;}last=millis();}}
+                if(micOverrun){e=7;break;}
+                if(!sentStop&&(finish||millis()-t>15000||!capture)){capture=false;}
+                if(!sentStop&&!s->tts&&xQueueReceive(micFrames,f,0)==pdTRUE){uint8_t packet[1275];int n=opus_encode(enc,f->pcm,960,packet,sizeof(packet));if(n<=0||!sendAudio(*s,packet,n)){e=9;break;}last=millis();}
+                if(!sentStop&&!capture&&(s->tts||uxQueueMessagesWaiting(micFrames)==0)){sentStop=true;stage=s->tts?4:3;if(!s->tts&&!sendState(*s,"listen","stop")){e=8;break;}last=millis();}
+                if(s->done&&millis()-s->doneAt>500&&PB::voiceHead.load()==PB::voiceTail.load()){success=s->played;break;}
+                delay(5);
+              }
+              if(!success&&!e)e=cancel?10:11;
+              if(s->mq&&s->hello&&!netLost)(void)sendState(*s,"goodbye",nullptr);
+            }while(false);
+            capture=false; // mic task checks capture again before queueing; queues remain allocated until next reset
+            PB::voiceMode=false;PB::action=PB::Stop;
+            if(s){close(*s);memset(s->key,0,sizeof(s->key));memset(s->nonce,0,sizeof(s->nonce));delete s;}
+            if(enc){opus_encoder_destroy(enc);}
+            if(dec){opus_decoder_destroy(dec);}
+            free(pcm);free(f);
+            if(messages){while(xQueueReceive(messages,&m,0)==pdTRUE)free(m.data);vQueueDelete(messages);messages=nullptr;}
+            // mic queue is retained to avoid a cross-task use-after-free; reset at next session.
+            stage=success?5:6;error=e;busy=false;vTaskDelete(nullptr);
+          }
+          static bool start(){
+            bool expected=false;if(regBusy||regState!=3||PB::phase!=PB::Linked||PB::action!=PB::None||micFault||!config||!busy.compare_exchange_strong(expected,true))return false;
+            if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<95000||heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<28000){error=12;stage=6;busy=false;return false;}
+            finish=false;cancel=false;publicText(transcript,"");publicText(answer,"");
+            if(xTaskCreate(task,"pb_dialog",16384,nullptr,3,nullptr)!=pdPASS){busy=false;error=1;stage=6;return false;}return true;
+          }
+          } // AI
+
+          // ADC1 / I2S DMA: one owner of GPIO35; never poll adc1_get_raw concurrently.
+          static std::atomic<bool> ledEnabled{true},ledFault{false};
+          static std::atomic<int> ledBrightness{28};
+          static void ledTranslate(const void* src,rmt_item32_t* dst,size_t size,size_t wanted,size_t* used,size_t* items){
+            const uint8_t* p=(const uint8_t*)src;size_t n=0,k=0;
+            while(n<size&&k+8<=wanted){uint8_t b=p[n++];for(int j=7;j>=0;--j){bool one=(b>>j)&1;auto& v=dst[k++];v.level0=1;v.duration0=one?32:16;v.level1=0;v.duration1=one?18:34;}}
+            *used=n;*items=k;
+          }
+          static bool initLed(){
+            rmt_config_t c{};c.rmt_mode=RMT_MODE_TX;c.channel=RMT_CHANNEL_0;c.gpio_num=GPIO_NUM_2;c.clk_div=2;c.mem_block_num=2;c.tx_config.idle_output_en=true;c.tx_config.idle_level=RMT_IDLE_LEVEL_LOW;
+            return rmt_config(&c)==ESP_OK&&rmt_driver_install(c.channel,0,0)==ESP_OK&&rmt_translator_init(c.channel,ledTranslate)==ESP_OK;
+          }
+          static void wheel(int h,uint8_t& r,uint8_t& g,uint8_t& b){
+            h%=768;if(h<256){r=255-h;g=h;b=0;}else if(h<512){h-=256;r=0;g=255-h;b=h;}else{h-=512;r=h;g=0;b=255-h;}
+          }
+          static void micLedTask(void*){
+            const bool leds=initLed();ledFault=!leds;
+            i2s_config_t cfg{};cfg.mode=(i2s_mode_t)(I2S_MODE_MASTER|I2S_MODE_RX|I2S_MODE_ADC_BUILT_IN);cfg.sample_rate=16000;cfg.bits_per_sample=I2S_BITS_PER_SAMPLE_16BIT;cfg.channel_format=I2S_CHANNEL_FMT_ONLY_LEFT;cfg.communication_format=I2S_COMM_FORMAT_STAND_MSB;cfg.intr_alloc_flags=0;cfg.dma_buf_count=4;cfg.dma_buf_len=320;
+            bool mic=i2s_driver_install(I2S_NUM_0,&cfg,0,nullptr)==ESP_OK&&i2s_set_adc_mode(ADC_UNIT_1,ADC1_CHANNEL_7)==ESP_OK&&i2s_adc_enable(I2S_NUM_0)==ESP_OK;
+            AI::micFault=!mic;uint16_t raw[320];AI::Frame f{};size_t pos=0;int dc=0,smooth=0,hue=0;bool was=false;uint8_t pixels[104*3]{};
+            for(;;){
+              size_t got=0;int peak=0;bool active=AI::capture.load();if(!active||!was)pos=0;was=active;
+              if(mic&&i2s_read(I2S_NUM_0,raw,sizeof(raw),&got,pdMS_TO_TICKS(120))==ESP_OK&&got){
+                for(size_t i=0;i<got/sizeof(raw[0]);i++){
+                  int x=raw[i]&4095;if(!dc)dc=x<<8;dc+=((x<<8)-dc)/64;int ac=x-(dc>>8);int amp=ac<0?-ac:ac;if(amp>peak)peak=amp;
+                  if(active){int v=ac*16;if(v>32767)v=32767;if(v<-32768)v=-32768;f.pcm[pos++]=(int16_t)v;
+                    if(pos==960){if(AI::capture&&AI::micFrames&&xQueueSend(AI::micFrames,&f,0)!=pdTRUE)AI::micOverrun=true;pos=0;}}
+                }
+              }else{if(mic&&active)AI::micFault=true;delay(20);}
+              smooth=peak>smooth?(smooth+peak*3)/4:(smooth*7+peak)/8;AI::level=smooth;
+              if(leds){int st=AI::stage.load();int bright=ledEnabled?ledBrightness.load():0;int bars=smooth*104/500;if(bars>104)bars=104;if(bars<0)bars=0;
+                hue=(hue+2+bars/6)%768;
+                for(int i=0;i<104;i++){
+                  uint8_t r=0,g=0,b=0;int intensity=0;
+                  if(st==1||st==3){r=st==1?100:255;g=st==1?0:85;b=st==1?255:0;intensity=70;}
+                  else if(st==2||st==4){r=0;g=st==2?140:255;b=st==2?255:60;intensity=i<bars?255:20;}
+                  else {wheel(hue+i*5,r,g,b);intensity=i<bars?255:0;}
+                  pixels[3*i]=(uint8_t)(g*bright*intensity/65025);pixels[3*i+1]=(uint8_t)(r*bright*intensity/65025);pixels[3*i+2]=(uint8_t)(b*bright*intensity/65025);
+                }
+                (void)rmt_write_sample(RMT_CHANNEL_0,pixels,sizeof(pixels),true);
+              }
+              delay(1);
+            }
+          }
+
+          static const char page[]=R"HTML(<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PARTYBOX AI 1.0</title><style>body{font:16px system-ui;background:#12151b;color:#eee;max-width:560px;margin:16px auto;padding:14px}h1{color:#bafb63;margin-bottom:0}section{background:#222933;border-radius:16px;margin:12px 0;padding:16px}button{background:#384657;color:#fff;padding:13px;border:0;border-radius:9px;font:inherit;width:100%;margin:5px 0}button:disabled{opacity:.35}.primary{background:#bafb63;color:#15220e;font-weight:bold}small{color:#c5cbd4}a{color:#bafb63}#code{font:bold 28px monospace;color:#bafb63}#answer,#question{overflow-wrap:anywhere}meter{width:100%}</style><h1>PARTYBOX AI 1.0</h1><small>B&#7843;n t&#237;ch h&#7907;p th&#7917; nghi&#7879;m &#183; t&#7921; v&#7873; WLED sau 10 ph&#250;t</small><section><h2>Xiaozhi Official</h2><div id="code"></div><p id="reg"></p><button id="register">L&#7845;y m&#227; k&#237;ch ho&#7841;t</button><a href="https://xiaozhi.me/" target="_blank" rel="noopener">M&#7903; xiaozhi.me</a><button id="activate">Ki&#7875;m tra k&#237;ch ho&#7841;t</button><small>&#272;&#259;ng k&#253; AI tr&#432;&#7899;c khi k&#7871;t n&#7889;i Bluetooth.</small></section><section><h2>INFINITY</h2><p id="state"></p><button id="find">Qu&#233;t / k&#7871;t n&#7889;i Bluetooth</button><button id="tone">Ph&#225;t &#226;m th&#7917;</button><button id="stop">D&#7915;ng &#226;m th&#7917;</button><button id="disconnect">Ng&#7855;t loa</button></section><section><h2>H&#7897;i tho&#7841;i AI</h2><p id="ai"></p><button class="primary" id="talk">B&#7855;t &#273;&#7847;u n&#243;i</button><button id="finish">N&#243;i xong / g&#7917;i c&#226;u h&#7887;i</button><button id="cancel">H&#7911;y h&#7897;i tho&#7841;i</button><small>Ch&#7901; tr&#7841;ng th&#225;i &#272;ang nghe r&#7891;i n&#243;i. MIC ch&#7881; g&#7917;i &#226;m thanh khi b&#7855;t &#273;&#7847;u h&#7897;i tho&#7841;i. T&#7921; k&#7871;t th&#250;c thu sau 15 gi&#226;y.</small><p id="question"></p><p id="answer"></p></section><section><h2>LED Music</h2><p>104 LED &#183; MIC GPIO35</p><meter id="mic" min="0" max="500" value="0"></meter><button id="ledon">B&#7853;t LED</button><button id="ledoff">T&#7855;t LED</button><small>Hi&#7879;u &#7913;ng VU theo bi&#234;n &#273;&#7897; &#226;m thanh; m&#224;u ri&#234;ng khi AI nghe, x&#7917; l&#253;, tr&#7843; l&#7901;i.</small></section><section><p id="info"></p><p id="msg"></p><button id="return">Tr&#7903; v&#7873; WLED ngay</button></section><script>const $=x=>document.getElementById(x),ids=['register','activate','find','tone','stop','disconnect','talk','finish','cancel','ledon','ledoff','return'];let busy=false;async function refresh(){try{let r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);let s=await r.json();$('code').textContent=s.code||'';$('reg').textContent=['Ch\u01b0a \u0111\u0103ng k\u00fd','\u0110ang li\u00ean h\u1ec7 m\u00e1y ch\u1ee7','Nh\u1eadp m\u00e3 tr\u00ean xiaozhi.me','\u0110\u00e3 nh\u1eadn c\u1ea5u h\u00ecnh','L\u1ed7i \u0111\u0103ng k\u00fd'][s.reg]+' \u00b7 '+s.transport+' \u00b7 HTTP '+s.http+' \u00b7 '+({0:'Ch\u1edd',1:'Chu\u1ea9n b\u1ecb',2:'\u0110\u1ed3ng b\u1ed9 gi\u1edd NTP',3:'\u0110\u1ecdc \u0111\u1ecbnh danh',4:'K\u00edch ho\u1ea1t',5:'G\u1eedi HTTPS',6:'\u0110\u00e3 nh\u1eadn ph\u1ea3n h\u1ed3i',10:'Thi\u1ebfu RAM',11:'Kh\u00f4ng \u0111\u1ed3ng b\u1ed9 \u0111\u01b0\u1ee3c gi\u1edd NTP',12:'L\u1ed7i \u0111\u1ecbnh danh NVS',13:'Thi\u1ebfu RAM t\u1ea1o JSON',14:'L\u1ed7i k\u1ebft n\u1ed1i HTTPS',15:'M\u00e1y ch\u1ee7 t\u1eeb ch\u1ed1i',16:'Ph\u1ea3n h\u1ed3i kh\u00f4ng h\u1ee3p l\u1ec7',17:'Kh\u00f4ng c\u00f3 c\u1ea5u h\u00ecnh ho\u1eb7c m\u00e3'}[s.regDiag]||'')+' ['+s.regDiag+'] '+(s.regDetail?s.regError:'');$('state').textContent=s.phase;$('ai').textContent=['Ch\u1edd','\u0110ang k\u1ebft n\u1ed1i','\u0110ang nghe','\u0110ang x\u1eed l\u00fd','\u0110ang tr\u1ea3 l\u1eddi','Ho\u00e0n t\u1ea5t','L\u1ed7i ho\u1eb7c \u0111\u00e3 h\u1ee7y'][s.ai]+' \u00b7 m\u00e3 '+s.aiError;$('question').textContent=s.question?'B\u1ea1n: '+s.question:'';$('answer').textContent=s.answer?'AI: '+s.answer:'';$('mic').value=s.mic;$('info').textContent=`RAM ${Math.round(s.heap/1024)} KiB \u00b7 kh\u1ed1i l\u1edbn ${Math.round(s.largest/1024)} KiB \u00b7 MIC ${s.micFault?'l\u1ed7i':'ho\u1ea1t \u0111\u1ed9ng'} \u00b7 LED ${s.ledFault?'l\u1ed7i':'ho\u1ea1t \u0111\u1ed9ng'} \u00b7 v\u1ec1 WLED sau ${s.sec}s`;for(let id of ids)$(id).disabled=busy||!(id==='return'||['ledon','ledoff'].includes(id)||['register','activate'].includes(id)&&s.phase==='off'&&!s.regBusy||id==='find'&&!s.regBusy&&!s.aiBusy&&['off','idle','not_found'].includes(s.phase)||id==='tone'&&!s.aiBusy&&s.phase==='connected'||id==='stop'&&!s.aiBusy&&['checking','testing'].includes(s.phase)||id==='disconnect'&&!s.aiBusy&&['checking','testing','connected'].includes(s.phase)||id==='talk'&&!s.aiBusy&&s.reg===3&&s.phase==='connected'&&!s.micFault||id==='finish'&&s.ai===2||id==='cancel'&&s.aiBusy)}catch(e){$('state').textContent='M\u1ea5t k\u1ebft n\u1ed1i';for(let id of ids)$(id).disabled=true}}for(let id of ids){$(id).disabled=true;$(id).onclick=async()=>{if(busy)return;busy=true;try{let r=await fetch('/cmd?cmd='+id,{method:'POST'});$('msg').textContent=await r.text()}catch(e){$('msg').textContent='M\u1ea5t k\u1ebft n\u1ed1i'}finally{busy=false;refresh()}}}refresh();setInterval(refresh,1000);</script></html>)HTML";
+          static const char rescuePage[]=R"HTML(<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PARTYBOX RECOVERY</title><style>body{background:#151820;color:white;font:17px system-ui;margin:24px}button,input{font:inherit;margin:10px 0}button{padding:12px}</style><h1>PARTYBOX RECOVERY</h1><p>Kh&#244;ng x&#225;c nh&#7853;n &#273;&#432;&#7907;c &#273;&#432;&#7901;ng quay v&#7873; WLED. AI v&#224; Bluetooth &#273;&#227; b&#7883; kh&#243;a.</p><button id="back">Th&#7917; quay l&#7841;i WLED</button><p>Ch&#7881; khi ph&#226;n v&#249;ng WLED kh&#244;ng c&#242;n nh&#7853;n di&#7879;n &#273;&#432;&#7907;c: ch&#7885;n &#273;&#250;ng file WLED CLUB DJ PRO X &#273;&#227; sao l&#432;u. File &#273;&#432;&#7907;c ki&#7875;m tra k&#237;ch th&#432;&#7899;c v&#224; SHA256.</p><input id="file" type="file" accept=".bin"><button id="restore">Kh&#244;i ph&#7909;c WLED</button><pre id="msg"></pre><script>const $=id=>document.getElementById(id);async function send(url,body){$('back').disabled=$('restore').disabled=true;try{let r=await fetch(url,{method:'POST',body});$('msg').textContent=await r.text()}catch(e){$('msg').textContent='M\u1ea5t k\u1ebft n\u1ed1i'}finally{$('back').disabled=$('restore').disabled=false}}$('back').onclick=()=>send('/cmd?cmd=return');$('restore').onclick=()=>{let f=$('file').files[0];if(f&&confirm('Kh\u00f4i ph\u1ee5c \u0111\u00fang b\u1ea3n WLED \u0111\u00e3 sao l\u01b0u?'))send('/restore',f)}</script></html>)HTML";
+          static esp_err_t rootHandler(httpd_req_t* r){if(!allowed(r))return ESP_OK;return reply(r,"200 OK","text/html; charset=utf-8",rescueMode?rescuePage:page);}
+          static esp_err_t restoreHandler(httpd_req_t* r){
+            if(!allowed(r,true))return ESP_OK;
+            if(!rescueMode || restoreArmed)return reply(r,"403 Forbidden","text/plain","Recovery only");
+            const esp_partition_t* running=esp_ota_get_running_partition();const esp_partition_t* other=esp_ota_get_next_update_partition(nullptr);
+            if(!running||!other||running->size!=0x180000||other->size!=0x180000||!((running->address==0x10000&&other->address==0x190000)||(running->address==0x190000&&other->address==0x10000)))return reply(r,"409 Conflict","text/plain","Unexpected partition layout");
+            if(isWled(other))return reply(r,"409 Conflict","text/plain","WLED recognized; use return. Refusing to overwrite it.");
+            constexpr size_t expectedSize=1291440;
+            const uint8_t expected[32]={0x1e,0x8c,0x73,0xd9,0xac,0xfd,0x91,0x51,0x7b,0xc9,0xe4,0xf9,0x43,0x3d,0x33,0x24,0xeb,0x50,0x43,0xf7,0xc0,0x97,0xb2,0x11,0x7c,0x19,0xe7,0xb5,0x02,0x57,0x0d,0x2d};
+            if(r->content_len!=expectedSize)return reply(r,"400 Bad Request","text/plain","Wrong backup size");
+            esp_ota_handle_t handle=0; if(esp_ota_begin(other,expectedSize,&handle)!=ESP_OK)return reply(r,"500 Internal Server Error","text/plain","OTA begin failed");
+            mbedtls_sha256_context ctx;
+            mbedtls_sha256_init(&ctx);
+            if (mbedtls_sha256_starts_ret(&ctx, 0) != 0) {
+              mbedtls_sha256_free(&ctx);
+              esp_ota_abort(handle);
+              return reply(r,"500 Internal Server Error","text/plain","SHA256 init failed");
+            }
+            uint8_t buf[1024],digest[32];size_t left=expectedSize;bool ok=true;
+            while(left){int got=httpd_req_recv(r,(char*)buf,left<sizeof(buf)?left:sizeof(buf));if(got<=0){ok=false;break;}
+              if(mbedtls_sha256_update_ret(&ctx,buf,got)!=0||esp_ota_write(handle,buf,got)!=ESP_OK){ok=false;break;}left-=got;}
+            if (mbedtls_sha256_finish_ret(&ctx, digest) != 0) {
+            ok = false;
+          }
+          mbedtls_sha256_free(&ctx);
+            if(!ok||left||memcmp(digest,expected,32)!=0){esp_ota_abort(handle);return reply(r,"400 Bad Request","text/plain","Invalid or interrupted WLED upload; not selected");}
+            if(esp_ota_end(handle)!=ESP_OK||!isWled(other)||esp_ota_set_boot_partition(other)!=ESP_OK)return reply(r,"500 Internal Server Error","text/plain","WLED validation or selection failed");
+            const esp_partition_t* boot=esp_ota_get_boot_partition();if(!boot||boot->address!=other->address)return reply(r,"500 Internal Server Error","text/plain","Boot selection not confirmed");
+            reply(r,"200 OK","text/plain","WLED selected; restarting");delay(200);esp_restart();return ESP_OK;
+          }
+          static esp_err_t statusHandler(httpd_req_t* r){
+            if(!allowed(r))return ESP_OK;
+            cJSON* root=cJSON_CreateObject(); if(!root)return reply(r,"503 Service Unavailable","text/plain","No memory");
+            uint32_t age=millis()-trialStart;
+            cJSON_AddStringToObject(root,"phase",PB::stateText(PB::phase.load()));
+            cJSON_AddNumberToObject(root,"heap",heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+            cJSON_AddNumberToObject(root,"largest",heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+            cJSON_AddNumberToObject(root,"err",PB::err.load());cJSON_AddNumberToObject(root,"sec",age>=trialMs?0:(trialMs-age)/1000);
+            cJSON_AddNumberToObject(root,"mic",AI::level.load());
+            cJSON_AddNumberToObject(root,"ai",AI::stage.load());cJSON_AddNumberToObject(root,"aiError",AI::error.load());cJSON_AddBoolToObject(root,"aiBusy",AI::busy.load());cJSON_AddBoolToObject(root,"micFault",AI::micFault.load());cJSON_AddBoolToObject(root,"ledFault",ledFault.load());
+            char qtext[256],atext[256];portENTER_CRITICAL(&AI::textMux);memcpy(qtext,AI::transcript,sizeof(qtext));memcpy(atext,AI::answer,sizeof(atext));portEXIT_CRITICAL(&AI::textMux);
+            cJSON_AddStringToObject(root,"question",qtext);cJSON_AddStringToObject(root,"answer",atext);cJSON_AddNumberToObject(root,"reg",regState.load());
+            cJSON_AddNumberToObject(root,"http",regHttp.load());cJSON_AddNumberToObject(root,"activation",activateHttp.load());
+            cJSON_AddBoolToObject(root,"regBusy",regBusy.load());
+            cJSON_AddNumberToObject(root,"regDiag",regDiag.load());cJSON_AddNumberToObject(root,"regDetail",regDetail.load());
+            cJSON_AddStringToObject(root,"regError",esp_err_to_name((esp_err_t)regDetail.load()));
+            char code[64],transport[16];portENTER_CRITICAL(&regMux);memcpy(code,activationCode,sizeof(code));memcpy(transport,transportName,sizeof(transport));portEXIT_CRITICAL(&regMux);
+            cJSON_AddStringToObject(root,"code",code);cJSON_AddStringToObject(root,"transport",transport);
+            char* text=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+            if(!text)return reply(r,"503 Service Unavailable","text/plain","No memory");
+            esp_err_t e=reply(r,"200 OK","application/json",text);cJSON_free(text);return e;
+          }
+          static esp_err_t cmdHandler(httpd_req_t* r){
+            if(!allowed(r,true))return ESP_OK;
+            char q[48],c[24];
+            if(httpd_req_get_url_query_str(r,q,sizeof(q))!=ESP_OK || httpd_query_key_value(q,"cmd",c,sizeof(c))!=ESP_OK)return reply(r,"400 Bad Request","text/plain","Missing command");
+            if(rescueMode){
+              if(strcmp(c,"return"))return reply(r,"403 Forbidden","text/plain","Recovery only");
+              if(!armReturn())return reply(r,"409 Conflict","text/plain","Cannot select previous WLED");
+              reply(r,"200 OK","text/plain","Returning to WLED");delay(200);esp_restart();return ESP_OK;
+            }
+            using namespace PB;int p=phase.load(),a=None;
+            if(!strcmp(c,"return")){reply(r,"200 OK","text/plain","Returning to WLED");delay(150);esp_restart();return ESP_OK;}
+            if(!strcmp(c,"ledon")||!strcmp(c,"ledoff")){ledEnabled=!strcmp(c,"ledon");return reply(r,"200 OK","text/plain","LED updated");}
+            if(!strcmp(c,"talk"))return AI::start()?reply(r,"202 Accepted","text/plain","Connecting to AI; wait for listening"):reply(r,"409 Conflict","text/plain","Register AI and connect INFINITY first; check RAM/MIC");
+            if(!strcmp(c,"finish")&&AI::stage==2){AI::finish=true;return reply(r,"202 Accepted","text/plain","Finishing recording");}
+            if(!strcmp(c,"cancel")&&AI::busy){AI::cancel=true;return reply(r,"202 Accepted","text/plain","Cancel requested");}
+            if(AI::busy)return reply(r,"409 Conflict","text/plain","Conversation active");
+            if(!strcmp(c,"register")||!strcmp(c,"activate"))return startRegistration(!strcmp(c,"activate"))?reply(r,"202 Accepted","text/plain","Xiaozhi request started"):reply(r,"409 Conflict","text/plain","Register before Bluetooth; RAM may be low");
+            if(!strcmp(c,"find")&&!regBusy.load()&&(p==Off||p==Idle||p==NotFound))a=Find;
+            else if(!strcmp(c,"tone")&&p==Linked)a=Tone;
+            else if(!strcmp(c,"stop")&&(p==Playing||p==Checking))a=Stop;
+            else if(!strcmp(c,"disconnect")&&(p==Linked||p==Playing||p==Checking))a=Disconnect;
+            int expected=None;if(a==None||!action.compare_exchange_strong(expected,a))return reply(r,"409 Conflict","text/plain","Unavailable");
+            return reply(r,"202 Accepted","text/plain","Accepted");
+          }
+          static bool startWeb(){
+            httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();cfg.stack_size=8192;cfg.lru_purge_enable=true;cfg.max_open_sockets=4;cfg.recv_wait_timeout=3;cfg.send_wait_timeout=3;
+            if(httpd_start(&web,&cfg)!=ESP_OK)return false;
+            httpd_uri_t root{};root.uri="/";root.method=HTTP_GET;root.handler=rootHandler;
+            httpd_uri_t status{};status.uri="/status";status.method=HTTP_GET;status.handler=statusHandler;
+            httpd_uri_t cmd{};cmd.uri="/cmd";cmd.method=HTTP_POST;cmd.handler=cmdHandler;
+            httpd_uri_t restore{};restore.uri="/restore";restore.method=HTTP_POST;restore.handler=restoreHandler;
+            if(httpd_register_uri_handler(web,&root)!=ESP_OK||httpd_register_uri_handler(web,&cmd)!=ESP_OK)return false;
+            return rescueMode?httpd_register_uri_handler(web,&restore)==ESP_OK:httpd_register_uri_handler(web,&status)==ESP_OK;
+          }
+          static void setup(){
+            restoreArmed=armReturn();
+            if(!restoreArmed){
+              puts("Return not armed; no Bluetooth test");rescueMode=true;
+              // Never erase NVS or filesystem. Recovery AP does not need saved WiFi.
+              if(startRescueAP())(void)startWeb();
+              return;
+            }
+            // Never erase NVS on init failure.
+            if(nvs_flash_init()!=ESP_OK || !loadWifi()){esp_restart();return;}
+            adc1_config_width(ADC_WIDTH_BIT_12);adc1_config_channel_atten(ADC1_CHANNEL_7,ADC_ATTEN_DB_11);
+            AI::micFrames=xQueueCreate(4,sizeof(AI::Frame));
+            if(!AI::micFrames||xTaskCreate(micLedTask,"pb_mic_led",6144,nullptr,4,nullptr)!=pdPASS){AI::micFault=true;ledFault=true;}
+            if(!startWeb()){esp_restart();return;}
+          }
+          static void loop(){if(!restoreArmed){delay(250);return;}
+              using namespace PB;int a=action.exchange(None);int p=phase.load();
+              if(a==Find && (p==Off||p==Idle||p==NotFound)) {
+                if(initialized.load())scan();else {state(Starting);if(xTaskCreate(initTask,"pb_bt_init",4096,nullptr,1,nullptr)!=pdPASS)failure(ESP_ERR_NO_MEM);}
+              } else if((a==Tone||a==Voice) && p==Linked){voiceMode=(a==Voice);mediaReady=false;err=0;state(Checking);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY));}
+              else if(a==Stop && (p==Playing||p==Checking)){voiceMode=false;mediaReady=false;toneOn=false;remaining=0;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if(a==Disconnect && (p==Linked||p==Playing||p==Checking)){toneOn=false;remaining=0;state(Connecting);ok(esp_a2d_source_disconnect(peer));}
+              p=phase.load();uint32_t age=millis()-started.load();
+              if(p==Playing && !voiceMode.load() && (!toneOn.load()||age>8000)){toneOn=false;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if((p==Checking||p==Suspending) && age>6000){toneOn=false;voiceMode=false;mediaReady=false;err=-6;state(Linked);}
+              else if(p==Connecting && age>20000){toneOn=false;err=-7;state(Fault);esp_a2d_source_disconnect(peer);}
+              else if(p==Scan && age>25000){err=-8;state(Fault);esp_bt_gap_cancel_discovery();}
+
+            delay(2);
+          }
+
+          extern "C" void app_main(){setup();for(;;)loop();}
+
+          PB_EOF
+      - name: Fetch LittleFS source
+        run: |
+          git clone --depth 1 --branch v2.9.3 https://github.com/littlefs-project/littlefs.git trial/main/littlefs
+          git -C trial/main/littlefs rev-parse HEAD | tee littlefs-revision.txt
+      - name: Fetch fixed point Opus source
+        run: |
+          git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git trial/opus
+          git -C trial/opus rev-parse HEAD | tee opus-revision.txt
+      - name: Build ESP-IDF application
+        run: |
+          set -eo pipefail
+          source /opt/esp/idf/export.sh
+          cd trial
+          idf.py set-target esp32 2>&1 | tee ../configure.log
+          idf.py build 2>&1 | tee ../build.log
+          idf.py size-components 2>&1 | tee ../components.txt
+      - name: Validate candidate and package app only
+        run: |
+          set -eo pipefail
+          source /opt/esp/idf/export.sh
+          xtensa-esp32-elf-nm --defined-only trial/build/partybox_ai_v10.elf > linked-symbols.txt
+          python3 - <<'PYREPORT'
+          from pathlib import Path
+          import hashlib,struct,shutil,subprocess
+          p=Path("trial/build/partybox_ai_v10.bin")
+          b=p.read_bytes()
+          assert b[0]==0xe9 and struct.unpack_from("<H",b,12)[0]==0,"Not classic ESP32 app"
+          assert len(b)<=0x180000,"Original OTA slot exceeded"
+          offset=b.find(b"STSW",256,768)
+          assert offset>=256 and offset+111<=768,"Compatibility tag absent from WLED search window"
+          magic,ver,version,release,taghash,major,minor,patch=struct.unpack_from("<II48s48sI3B",b,offset)
+          assert magic==0x57535453 and ver==2 and version.rstrip(b"\0")==b"17.0.0-partybox-ai10reg"
+          assert release.rstrip(b"\0")==b"ESP32_V4" and (major,minor,patch)==(17,0,0)
+          check=5381
+          for c in release.rstrip(b"\0"):check=(check*33+c)&0xffffffff
+          assert check==taghash
+          assert b"PARTYBOX-RECOVERY" in b and b"Wrong backup size" in b
+          assert b"INFINITY" in b and b"Return not armed" in b and b"api.tenclass.net/xiaozhi/ota/" in b
+          cfg=Path("trial/sdkconfig").read_text().splitlines()
+          for required in ["CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048","CONFIG_BT_ENABLED=y","CONFIG_BT_CLASSIC_ENABLED=y","CONFIG_BT_A2DP_ENABLE=y","CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y","CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y"]:
+              assert required in cfg,required
+          for unwanted in ["CONFIG_BT_BLE_ENABLED=y","CONFIG_BT_SPP_ENABLED=y","CONFIG_BT_HFP_ENABLE=y","CONFIG_BT_HID_ENABLED=y"]:
+              assert unwanted not in cfg,unwanted
+          assert "OPUS_FIXED_POINT:BOOL=ON" in Path("trial/build/CMakeCache.txt").read_text(),"Expected fixed-point Opus"
+          map_text=Path("trial/build/partybox_ai_v10.map").read_text(errors="replace")
+          for symbol in ["opus_encode","opus_decode","esp_websocket_client_send_bin","esp_mqtt_client_publish","i2s_read","rmt_write_sample"]:
+              assert symbol in map_text,symbol
+          # ESP-IDF 4.4 may map the mbedTLS API to ESP hardware AES symbols.
+          # Verify a reference from the application object and a real definition
+          # in the final ELF, rather than requiring one literal map-file name.
+          aes_names={"mbedtls_aes_crypt_ctr","esp_aes_crypt_ctr"}
+          def names(nm):
+              return {line.split()[-1] for line in nm.splitlines() if line.split()}
+          objs=list(Path("trial/build/esp-idf/main").rglob("main.cpp.obj"))
+          assert len(objs)==1,f"Expected one application object, found {objs}"
+          refs=subprocess.check_output(["xtensa-esp32-elf-nm","--undefined-only",str(objs[0])],text=True)
+          Path("application-symbols.txt").write_text(refs)
+          linked=names(Path("linked-symbols.txt").read_text())
+          aes_refs=names(refs)&aes_names
+          aes_verified=aes_refs&linked
+          assert aes_verified,f"AES-CTR implementation not verified: application refs={sorted(aes_refs)}, linked={sorted(linked&aes_names)}"
+          print("Verified application AES-CTR reference and linked implementation:",sorted(aes_verified))
+          out=Path("candidate");out.mkdir(exist_ok=True)
+          name="PARTYBOX_AI_V10_REG_FIX_REVIEW_BEFORE_FLASH.bin"
+          (out/name).write_bytes(b)
+          report=f"""FUNCTIONAL BETA CANDIDATE - REVIEW BEFORE FLASH
+          Bytes: {len(b)}
+          OTA limit: {0x180000}
+          Remaining bytes: {0x180000-len(b)}
+          SHA256: {hashlib.sha256(b).hexdigest()}
+          AES-CTR linked implementation: {", ".join(sorted(aes_verified))}
+          HTTP headers up to 2048 bytes; IPv4 and IPv4-mapped IPv6 same-subnet peer validation. Registration diagnostics (regDiag/regDetail), configured WLED DNS for static IP, multiple NTP hosts, ASCII HTML/JS escapes for Vietnamese. TLS verification retained. Runtime registration and LAN not yet verified.
+          Native WiFi, local web, Xiaozhi registration, manual one-turn Opus conversation, A2DP speech and GPIO35 ADC/I2S with GPIO2 104 GRB LEDs.
+          Reads WLED LittleFS using callbacks that reject writes/erase, never formats filesystem.
+          Attempts to select WLED as next boot before WiFi/BT; ten-minute return timer. Hardware recovery is NOT validated.
+          Both WebSocket and MQTT/UDP implemented against supplied reference; common HTTPS CA bundle and bounded PEM root set for dialogue, certificate coverage not verified. Runtime, broker downlink, ADC quality, peak heap and LED timing not verified. Recovery-only upload endpoint; no general OTA endpoint. No partition/bootloader images shipped.
+          Explicit ESP32_V4 migration tag; version identifies PARTYBOX, not WLED. Metadata is not a runtime safety guarantee.
+          Recovery AP PARTYBOX-RECOVERY, only if return could not be armed. Password: PB09-b43d802466
+          Recovery upload accepts only known CLUB DJ PRO X backup size and SHA256; refuses to overwrite recognized WLED.
+          Backup bytes: 1291440; SHA256: 1e8c73d9acfd91517bc9e4f9433d3324eb5043f7c097b2117c19e7b502570d2d
+          No verified bootloader automatic rollback; startup before app_main is still a risk. Do not bypass validation. Review before flashing.
+          """
+          (out/"REPORT.txt").write_text(report)
+          shutil.copyfile("trial/build/partybox_ai_v10.map",out/"firmware.map")
+          print(report)
+          PYREPORT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PARTYBOX-AI-V10-REG-FIX-LOG
+          path: |
+            configure.log
+            build.log
+            components.txt
+            littlefs-revision.txt
+            opus-revision.txt
+            trial/sdkconfig
+            trial/build/partybox_ai_v10.map
+            linked-symbols.txt
+            application-symbols.txt
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: PARTYBOX-AI-V10-REG-FIX-CANDIDATE
+          path: candidate/
+          if-no-files-found: error
