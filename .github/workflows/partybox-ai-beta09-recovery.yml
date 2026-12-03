@@ -1,0 +1,698 @@
+name: PARTYBOX AI - BETA 09 functional candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: espressif/idf:v4.4.8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Create functional candidate
+        run: |
+          mkdir -p trial/main
+          cat > trial/CMakeLists.txt <<'PB_EOF'
+          cmake_minimum_required(VERSION 3.16)
+          include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+          set(PROJECT_VER "0.9.0")
+          project(partybox_ai_beta09)
+          PB_EOF
+          cat > trial/main/CMakeLists.txt <<'PB_EOF'
+          idf_component_register(SRCS "main.cpp" "littlefs/lfs.c" "littlefs/lfs_util.c" INCLUDE_DIRS "." "littlefs" REQUIRES bt esp_wifi esp_netif esp_event esp_http_server lwip mbedtls app_update esp_timer nvs_flash esp_http_client json driver)
+          target_compile_definitions(${COMPONENT_LIB} PRIVATE LFS_NO_DEBUG LFS_NO_WARN LFS_NO_ERROR)
+          target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,-u,partybox_migration_tag")
+          PB_EOF
+          cat > trial/original.csv <<'PB_EOF'
+          # Name, Type, SubType, Offset, Size, Flags
+          nvs,data,nvs,0x9000,0x5000,
+          otadata,data,ota,0xe000,0x2000,
+          app0,app,ota_0,0x10000,0x180000,
+          app1,app,ota_1,0x190000,0x180000,
+          spiffs,data,spiffs,0x310000,0xF0000,
+          PB_EOF
+          cat > trial/sdkconfig.defaults <<'PB_EOF'
+          CONFIG_IDF_TARGET="esp32"
+          CONFIG_PARTITION_TABLE_CUSTOM=y
+          CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="original.csv"
+          CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+          CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+          CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+          CONFIG_BT_ENABLED=y
+          CONFIG_BT_BLUEDROID_ENABLED=y
+          CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+          CONFIG_BT_CLASSIC_ENABLED=y
+          CONFIG_BT_A2DP_ENABLE=y
+          CONFIG_BT_SSP_ENABLED=y
+          # CONFIG_BT_BLE_ENABLED is not set
+          # CONFIG_BT_SPP_ENABLED is not set
+          # CONFIG_BT_HFP_ENABLE is not set
+          # CONFIG_BT_HID_ENABLED is not set
+          CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+          CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+          CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
+          CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+          PB_EOF
+          cat > trial/main/main.cpp <<'PB_EOF'
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <esp_system.h>
+          #include <esp_partition.h>
+          #include <nvs_flash.h>
+          #include <nvs.h>
+          #include <esp_wifi.h>
+          #include <esp_netif.h>
+          #include <esp_event.h>
+          #include <esp_http_server.h>
+          #include <lwip/sockets.h>
+          #include <mbedtls/base64.h>
+          #include <esp_ota_ops.h>
+          #include <esp_timer.h>
+          #include <sdkconfig.h>
+          #if !defined(CONFIG_BT_ENABLED) || !(defined(CONFIG_BT_BLUEDROID_ENABLED) || defined(CONFIG_BLUEDROID_ENABLED))
+          #error "PARTYBOX: this framework does not include Classic Bluetooth/Bluedroid"
+          #endif
+          #include <esp_bt.h>
+          #include <esp_bt_main.h>
+          #include <esp_bt_device.h>
+          #include <esp_gap_bt_api.h>
+          #include <esp_a2dp_api.h>
+          #include <esp_heap_caps.h>
+          #include <cJSON.h>
+          #include <driver/adc.h>
+          #include <driver/rmt.h>
+          #include <atomic>
+          #include <cstring>
+          #include <ctime>
+          #include <esp_crt_bundle.h>
+          #include <esp_sntp.h>
+          #include <lfs.h>
+          #include <mbedtls/sha256.h>
+          // Explicit migration compatibility tag for the existing ESP32_V4 layout.
+          // This is PARTYBOX, NOT WLED; the tag alone does not establish runtime safety.
+          struct __attribute__((packed)) MigrationTag {
+            uint32_t magic, version; char firmware[48], release[48]; uint32_t hash; uint8_t minimum[3];
+          };
+          extern "C" const MigrationTag partybox_migration_tag __attribute__((used,section(".rodata_custom_desc"))) = {
+            0x57535453,2,"17.0.0-partybox-beta09","ESP32_V4",3706190747u,{17,0,0}
+          };
+          static_assert(sizeof(MigrationTag)==111,"metadata size");
+
+          // Functional candidate: registration, Bluetooth tone and MIC diagnostics only.
+          static uint32_t millis(){return static_cast<uint32_t>(esp_timer_get_time()/1000);}
+          static void delay(uint32_t ms){TickType_t ticks=pdMS_TO_TICKS(ms);vTaskDelay(ticks?ticks:1);}
+          namespace PB {
+          enum Phase { Off, Starting, Idle, Scan, Connecting, Linked, Checking, Playing, Suspending, Fault, NotFound, LowHeap };
+          enum Action { None, Find, Tone, Stop, Disconnect };
+          static std::atomic<int> phase{Off}, action{None}, err{0};
+          static std::atomic<bool> initialized{false}, found{false}, toneOn{false};
+          static std::atomic<uint32_t> remaining{0}, started{0};
+          static esp_bd_addr_t peer{};
+          static uint32_t osc=0;
+          static constexpr uint32_t totalFrames() { return 110250; }
+          static bool samePeer(const uint8_t *bda) { return found.load() && memcmp(peer,bda,6)==0; }
+          static void failure(esp_err_t e) { toneOn=false; err=(int)e; phase=Fault; }
+          static bool ok(esp_err_t e) { if(e==ESP_OK)return true; failure(e);return false; }
+          static void state(int p) { started=millis(); phase=p; }
+          static bool nameMatches(const uint8_t *p, size_t n) {
+            static const char target[]="INFINITY";
+            while(n && p[n-1]==0)--n;
+            return n==sizeof(target)-1 && memcmp(p,target,n)==0;
+          }
+          static void gap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_BT_GAP_DISC_RES_EVT: {
+                if(phase!=Scan || found.load())break;
+                bool match=false;
+                for(int i=0;i<p->disc_res.num_prop;i++) {
+                  const auto &v=p->disc_res.prop[i];
+                  if(!v.val || v.len<=0)continue;
+                  if(v.type==ESP_BT_GAP_DEV_PROP_BDNAME) match |= nameMatches((const uint8_t*)v.val,v.len);
+                  if(v.type==ESP_BT_GAP_DEV_PROP_EIR && v.len>=240) {
+                    uint8_t n=0;
+                    uint8_t *s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME,&n);
+                    if(!s) s=esp_bt_gap_resolve_eir_data((uint8_t*)v.val,ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME,&n);
+                    if(s)match |= nameMatches(s,n);
+                  }
+                }
+                if(match) {memcpy(peer,p->disc_res.bda,6);found=true;esp_bt_gap_cancel_discovery();}
+                break;
+              }
+              case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+                if(p->disc_st_chg.state==ESP_BT_GAP_DISCOVERY_STOPPED && phase==Scan) {
+                  if(!found.load())state(NotFound);
+                  else {state(Connecting);ok(esp_a2d_source_connect(peer));}
+                }
+                break;
+              case ESP_BT_GAP_PIN_REQ_EVT: {
+                esp_bt_pin_code_t code={ '0','0','0','0' };
+                bool accept=samePeer(p->pin_req.bda) && !p->pin_req.min_16_digit;
+                esp_bt_gap_pin_reply(p->pin_req.bda,accept,accept?4:0,code);break;
+              }
+              case ESP_BT_GAP_CFM_REQ_EVT:
+                esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda,samePeer(p->cfm_req.bda));break;
+              default:break;
+            }
+          }
+          static int32_t audio(uint8_t *data,int32_t len) {
+            if(!data || len<=0)return 0;
+            memset(data,0,len);
+            if(!toneOn.load())return len;
+            uint32_t rem=remaining.load();
+            // Quiet 440 Hz triangle wave, stereo, ~2.5 seconds; fade at both ends.
+            for(int32_t i=0;i+3<len && rem && toneOn.load();i+=4,--rem) {
+              osc+=440; if(osc>=44100)osc-=44100;
+              int32_t v=osc<22050?(int32_t)osc*2:88200-(int32_t)osc*2;
+              int32_t sample=(v-22050)*1200/22050;
+              const uint32_t total=totalFrames(), fade=2205;
+              uint32_t edge=rem<total-rem?rem:total-rem;
+              if(edge<fade) sample=sample*(int32_t)edge/(int32_t)fade;
+              uint16_t u=(uint16_t)(int16_t)sample;
+              data[i]=data[i+2]=u&255;data[i+1]=data[i+3]=u>>8;
+            }
+            remaining=rem;
+            if(!rem)toneOn=false;
+            return len;
+          }
+          static void a2dp(esp_a2d_cb_event_t event,esp_a2d_cb_param_t *p) {
+            if(!p)return;
+            switch(event) {
+              case ESP_A2D_CONNECTION_STATE_EVT:
+                if(!samePeer(p->conn_stat.remote_bda))break;
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_CONNECTED)state(Linked);
+                if(p->conn_stat.state==ESP_A2D_CONNECTION_STATE_DISCONNECTED){toneOn=false;remaining=0;state(Idle);}
+                break;
+              case ESP_A2D_MEDIA_CTRL_ACK_EVT:
+                if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY && phase==Checking) {
+                  if(p->media_ctrl_stat.status==ESP_A2D_MEDIA_CTRL_ACK_SUCCESS){remaining=totalFrames();toneOn=true;state(Playing);if(!ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START)))toneOn=false;}
+                  else {err=-3;state(Linked);}
+                } else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_START && p->media_ctrl_stat.status!=ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {toneOn=false;err=-4;state(Linked);}
+                else if(p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_SUSPEND && phase==Suspending){if(p->media_ctrl_stat.status!=ESP_A2D_MEDIA_CTRL_ACK_SUCCESS)err=-5;state(Linked);}
+                break;
+              default:break;
+            }
+          }
+          static void scan() {
+            if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<28000){state(LowHeap);err=-2;return;}
+            found=false;err=0;state(Scan);ok(esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,8,0));
+          }
+          static void initTask(void*) {
+            do {
+              if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<90000 || heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<32000){err=-2;state(LowHeap);break;}
+              if(esp_bt_controller_get_status()!=ESP_BT_CONTROLLER_STATUS_IDLE){failure(ESP_ERR_INVALID_STATE);break;}
+              // No BLE used by this trial build. Free BLE controller memory until reboot.
+              (void)esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+              esp_bt_controller_config_t cfg=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+              cfg.mode=ESP_BT_MODE_CLASSIC_BT;
+              if(!ok(esp_bt_controller_init(&cfg)))break;
+              if(!ok(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT)))break;
+              if(!ok(esp_bluedroid_init()))break;
+              if(!ok(esp_bluedroid_enable()))break;
+              if(!ok(esp_bt_dev_set_device_name("PARTYBOX ULTRA")))break;
+              if(!ok(esp_bt_gap_register_callback(gap)))break;
+              if(!ok(esp_a2d_register_callback(a2dp)))break;
+              if(!ok(esp_a2d_source_register_data_callback(audio)))break;
+              if(!ok(esp_a2d_source_init()))break;
+              initialized=true;
+              // Give the BT task time to finish asynchronous profile setup before discovery.
+              vTaskDelay(pdMS_TO_TICKS(700));scan();
+            } while(false);
+            vTaskDelete(nullptr);
+          }
+          static const char* stateText(int p){switch(p){case Off:return "off";case Starting:return "starting";case Idle:return "idle";case Scan:return "scanning";case Connecting:return "connecting";case Linked:return "connected";case Checking:return "checking";case Playing:return "testing";case Suspending:return "stopping";case Fault:return "error";case NotFound:return "not_found";case LowHeap:return "low_heap";default:return "unknown";}}
+
+          } // namespace PB
+          static httpd_handle_t web=nullptr;
+          static esp_netif_t *station=nullptr;
+          static bool restoreArmed=false;
+          static bool rescueMode=false;
+          static const char rescuePassword[]="PB09-b43d802466";
+          static char settingsPin[5]{};
+          static const uint32_t trialMs=300000;
+          static uint32_t trialStart=0;
+          static esp_timer_handle_t trialTimer=nullptr;
+          static void returnToWled(void*) { esp_restart(); }
+          // Select the previous, validated application BEFORE Wi-Fi or Bluetooth.
+          // This is a proposed trial mechanism, not a guarantee of hardware recovery.
+          static bool isWled(const esp_partition_t* part) {
+            if(!part)return false;
+            esp_app_desc_t desc{};
+            if(esp_ota_get_partition_description(part,&desc)!=ESP_OK)return false;
+            uint8_t head[1024];
+            if(esp_partition_read(part,0,head,sizeof(head))!=ESP_OK)return false;
+            for(size_t i=256;i+sizeof(MigrationTag)<=sizeof(head);++i){
+              MigrationTag tag{};memcpy(&tag,head+i,sizeof(tag));
+              if(tag.magic!=0x57535453 || (tag.version!=1 && tag.version!=2))continue;
+              if(!memchr(tag.release,0,sizeof(tag.release))||!memchr(tag.firmware,0,sizeof(tag.firmware)))continue;
+              if(strcmp(tag.release,"ESP32_V4")!=0 && strcmp(tag.release,"ESP32")!=0)continue;
+              if(strstr(tag.firmware,"partybox"))continue;
+              uint32_t check=5381;for(const unsigned char* q=(const unsigned char*)tag.release;*q;++q)check=check*33+*q;
+              if(check==tag.hash)return true;
+            }
+            return false;
+          }
+          static bool armReturn() {
+            const esp_partition_t *running=esp_ota_get_running_partition();
+            const esp_partition_t *other=esp_ota_get_next_update_partition(nullptr);
+            if(!running || !other || running->size!=0x180000 || other->size!=0x180000 ||
+               !((running->address==0x10000 && other->address==0x190000)||(running->address==0x190000 && other->address==0x10000))) return false;
+            if(!isWled(other))return false;
+            if(esp_ota_set_boot_partition(other)!=ESP_OK) return false;
+            const esp_partition_t* boot=esp_ota_get_boot_partition();
+            if(!boot || boot->address!=other->address) return false;
+            esp_timer_create_args_t args{}; args.callback=returnToWled; args.name="return_wled";
+            if(esp_timer_create(&args,&trialTimer)!=ESP_OK || esp_timer_start_once(trialTimer,300000000ULL)!=ESP_OK){esp_restart();return false;}
+            trialStart=millis();return true;
+          }
+
+          // Read the original LittleFS partition directly: no VFS formatting, erase, or program.
+          static int fsRead(const struct lfs_config* c,lfs_block_t block,lfs_off_t off,void* data,lfs_size_t n){
+            const auto* p=static_cast<const esp_partition_t*>(c->context);
+            if(block>=c->block_count || off>c->block_size || n>c->block_size-off)return LFS_ERR_IO;
+            return esp_partition_read(p,(size_t)block*c->block_size+off,data,n)==ESP_OK?0:LFS_ERR_IO;
+          }
+          static int fsProg(const struct lfs_config*,lfs_block_t,lfs_off_t,const void*,lfs_size_t){return LFS_ERR_IO;}
+          static int fsErase(const struct lfs_config*,lfs_block_t){return LFS_ERR_IO;}
+          static int fsSync(const struct lfs_config*){return 0;}
+          static cJSON* readJson(lfs_t* fs,const char* path,size_t max){
+            lfs_file_t f{};
+            if(lfs_file_open(fs,&f,path,LFS_O_RDONLY)<0)return nullptr;
+            lfs_soff_t len=lfs_file_size(fs,&f);
+            char* data=nullptr; cJSON* doc=nullptr;
+            if(len>0 && (size_t)len<=max){
+              data=(char*)malloc((size_t)len+1);
+              if(data && lfs_file_read(fs,&f,data,len)==len){data[len]=0;doc=cJSON_Parse(data);}
+            }
+            lfs_file_close(fs,&f);
+            if(data){memset(data,0,(size_t)len+1);free(data);}
+            return doc;
+          }
+          static cJSON* field(cJSON* o,const char* k){return cJSON_GetObjectItemCaseSensitive(o,k);}
+          static bool readString(cJSON* o,const char* key,char* dst,size_t cap,bool required){
+            cJSON* v=field(o,key); if(!v)return !required;
+            if(!cJSON_IsString(v)||!v->valuestring||strlen(v->valuestring)>=cap)return false;
+            strcpy(dst,v->valuestring);return true;
+          }
+          static uint32_t readIP(cJSON* a){
+            if(!cJSON_IsArray(a)||cJSON_GetArraySize(a)!=4)return 0;
+            uint32_t v=0;
+            for(int i=0;i<4;i++){cJSON* x=cJSON_GetArrayItem(a,i);if(!cJSON_IsNumber(x)||x->valueint<0||x->valueint>255)return 0;v|=((uint32_t)x->valueint)<<(i*8);}
+            return v;
+          }
+          static bool readWled(char* ssid,char* pass,uint32_t& ip,uint32_t& gw,uint32_t& sn){
+            const esp_partition_t* p=esp_partition_find_first(ESP_PARTITION_TYPE_DATA,ESP_PARTITION_SUBTYPE_DATA_SPIFFS,"spiffs");
+            if(!p||p->address!=0x310000||p->size!=0xf0000)return false;
+            lfs_config c{};c.context=(void*)p;c.read=fsRead;c.prog=fsProg;c.erase=fsErase;c.sync=fsSync;
+            c.read_size=16;c.prog_size=16;c.block_size=4096;c.block_count=p->size/4096;c.block_cycles=500;c.cache_size=512;c.lookahead_size=32;
+            lfs_t fs{};if(lfs_mount(&fs,&c)<0)return false;
+            cJSON* cfg=readJson(&fs,"/cfg.json",65536);
+            cJSON* v=cJSON_GetArrayItem(field(field(cfg,"nw"),"ins"),0);
+            bool ok=readString(v,"ssid",ssid,33,true)&&ssid[0];
+            ip=readIP(field(v,"ip"));gw=readIP(field(v,"gw"));sn=readIP(field(v,"sn"));
+            cJSON_Delete(cfg);
+            cJSON* sec=readJson(&fs,"/wsec.json",32768);
+            cJSON* entry=cJSON_GetArrayItem(field(field(sec,"nw"),"ins"),0);
+            ok=ok&&sec&&entry&&readString(entry,"psk",pass,65,true)&&readString(sec,"pin",settingsPin,sizeof(settingsPin),false);
+            cJSON_Delete(sec);lfs_unmount(&fs);return ok;
+          }
+          static bool loadWifi() {
+            char ssid[33]{},pass[65]{};
+            uint32_t ip=0,gw=0,sn=0;
+            if(!readWled(ssid,pass,ip,gw,sn))return false;
+            esp_err_t e=esp_netif_init();
+            if(e!=ESP_OK && e!=ESP_ERR_INVALID_STATE)return false;
+            e=esp_event_loop_create_default();
+            if(e!=ESP_OK && e!=ESP_ERR_INVALID_STATE)return false;
+            station=esp_netif_create_default_wifi_sta();
+            if(!station)return false;
+            wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
+            init.nvs_enable=0;
+            if(esp_wifi_init(&init)!=ESP_OK || esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK || esp_wifi_set_mode(WIFI_MODE_STA)!=ESP_OK)return false;
+            if((uint32_t)ip && (uint32_t)gw && (uint32_t)sn){
+              if(esp_netif_dhcpc_stop(station)!=ESP_OK)return false;
+              esp_netif_ip_info_t fixed{};fixed.ip.addr=(uint32_t)ip;fixed.gw.addr=(uint32_t)gw;fixed.netmask.addr=(uint32_t)sn;
+              if(esp_netif_set_ip_info(station,&fixed)!=ESP_OK)return false;
+              esp_netif_dns_info_t dns{};dns.ip.type=ESP_IPADDR_TYPE_V4;dns.ip.u_addr.ip4.addr=gw;
+              (void)esp_netif_set_dns_info(station,ESP_NETIF_DNS_MAIN,&dns);
+            }
+            wifi_config_t cfg{};
+            memcpy(cfg.sta.ssid,ssid,strlen(ssid));memcpy(cfg.sta.password,pass,strlen(pass));
+            memset(pass,0,sizeof(pass));
+            e=esp_wifi_set_config(WIFI_IF_STA,&cfg);memset(&cfg,0,sizeof(cfg));
+            if(e!=ESP_OK || esp_wifi_start()!=ESP_OK || esp_wifi_connect()!=ESP_OK)return false;
+            uint32_t start=millis();
+            while(millis()-start<22000){
+              esp_netif_ip_info_t info{};wifi_ap_record_t ap{};
+              if(esp_wifi_sta_get_ap_info(&ap)==ESP_OK && esp_netif_get_ip_info(station,&info)==ESP_OK && info.ip.addr)return true;
+              delay(100);
+            }
+            return false;
+          }
+          // Only used when automatic return could not be armed. No AI/BT in this mode.
+          static bool startRescueAP(){
+            if(!rescueMode)return false;
+            // Initialize existing NVS without erasing or changing its layout.
+            (void)nvs_flash_init();
+            esp_err_t e=esp_netif_init();if(e!=ESP_OK&&e!=ESP_ERR_INVALID_STATE)return false;
+            e=esp_event_loop_create_default();if(e!=ESP_OK&&e!=ESP_ERR_INVALID_STATE)return false;
+            station=esp_netif_create_default_wifi_ap();if(!station)return false;
+            wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();init.nvs_enable=0;
+            if(esp_wifi_init(&init)!=ESP_OK||esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK||esp_wifi_set_mode(WIFI_MODE_AP)!=ESP_OK)return false;
+            wifi_config_t ap{};const char* name="PARTYBOX-RECOVERY";
+            memcpy(ap.ap.ssid,name,strlen(name));ap.ap.ssid_len=strlen(name);
+            memcpy(ap.ap.password,rescuePassword,strlen(rescuePassword));ap.ap.authmode=WIFI_AUTH_WPA2_PSK;
+            ap.ap.channel=6;ap.ap.max_connection=1;
+            if(esp_wifi_set_config(WIFI_IF_AP,&ap)!=ESP_OK)return false;
+            return esp_wifi_start()==ESP_OK;
+          }
+          static esp_err_t reply(httpd_req_t* r,const char* status,const char* type,const char* body){
+            httpd_resp_set_status(r,status);httpd_resp_set_type(r,type);
+            httpd_resp_set_hdr(r,"Cache-Control","no-store");
+            return httpd_resp_send(r,body,HTTPD_RESP_USE_STRLEN);
+          }
+          static bool allowed(httpd_req_t* r,bool post=false){
+            sockaddr_in remote{};socklen_t n=sizeof(remote);esp_netif_ip_info_t info{};
+            if((!restoreArmed && !rescueMode) || !station || getpeername(httpd_req_to_sockfd(r),(sockaddr*)&remote,&n)!=0 || remote.sin_family!=AF_INET || esp_netif_get_ip_info(station,&info)!=ESP_OK || !info.netmask.addr || ((remote.sin_addr.s_addr&info.netmask.addr)!=(info.ip.addr&info.netmask.addr))){reply(r,"403 Forbidden","text/plain","Local WiFi only");return false;}
+            if(settingsPin[0]){
+              char plain[24],expected[64],provided[64];unsigned char encoded[40];size_t olen=0;
+              snprintf(plain,sizeof(plain),"partybox:%s",settingsPin);
+              if(mbedtls_base64_encode(encoded,sizeof(encoded),&olen,(const unsigned char*)plain,strlen(plain))!=0){reply(r,"500 Internal Server Error","text/plain","Auth error");return false;}
+              snprintf(expected,sizeof(expected),"Basic %.*s",(int)olen,(const char*)encoded);memset(plain,0,sizeof(plain));
+              if(httpd_req_get_hdr_value_str(r,"Authorization",provided,sizeof(provided))!=ESP_OK || strcmp(expected,provided)){
+                httpd_resp_set_hdr(r,"WWW-Authenticate","Basic realm=\"partybox\"");reply(r,"401 Unauthorized","text/plain","Authentication required");return false;
+              }
+            }
+            if(post){
+              char origin[144],host[128],expected[144];
+              if(httpd_req_get_hdr_value_str(r,"Origin",origin,sizeof(origin))!=ESP_OK || httpd_req_get_hdr_value_str(r,"Host",host,sizeof(host))!=ESP_OK){reply(r,"403 Forbidden","text/plain","Origin denied");return false;}
+              snprintf(expected,sizeof(expected),"http://%s",host);
+              if(strcmp(origin,expected)){reply(r,"403 Forbidden","text/plain","Origin denied");return false;}
+            }
+            return true;
+          }
+          #include <esp_http_client.h>
+          #include <initializer_list>
+          #include <esp_spi_flash.h>
+          namespace XZ {
+          static const char endpoint[]="https://api.tenclass.net/xiaozhi/ota/";
+          struct Identity { char mac[18]; char uuid[37]; };
+          struct Config { char code[64], challenge[256], ws[512], token[1024], broker[256], client[256], user[512], pass[512], topic[256]; int version; bool mqtt; };
+          static bool identity(Identity &id){
+            uint8_t mac[6]; if(esp_read_mac(mac,ESP_MAC_WIFI_STA)!=ESP_OK)return false;
+            snprintf(id.mac,sizeof(id.mac),"%02x:%02x:%02x:%02x:%02x:%02x",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+            nvs_handle_t h; if(nvs_open("pb_xz",NVS_READWRITE,&h)!=ESP_OK)return false;
+            size_t len=sizeof(id.uuid); esp_err_t e=nvs_get_str(h,"uuid",id.uuid,&len);
+            if(e==ESP_ERR_NVS_NOT_FOUND){
+              uint8_t b[16]; esp_fill_random(b,sizeof(b)); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
+              snprintf(id.uuid,sizeof(id.uuid),"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+              e=nvs_set_str(h,"uuid",id.uuid); if(e==ESP_OK)e=nvs_commit(h);
+            }
+            nvs_close(h); return e==ESP_OK && strlen(id.uuid)==36;
+          }
+          static char* queryBody(const Identity &id){
+            cJSON* r=cJSON_CreateObject(); if(!r)return nullptr;
+            cJSON_AddNumberToObject(r,"version",2); cJSON_AddStringToObject(r,"language","vi-VN");
+            cJSON_AddNumberToObject(r,"flash_size",spi_flash_get_chip_size());
+            char heap[24]; snprintf(heap,sizeof(heap),"%u",(unsigned)esp_get_minimum_free_heap_size());
+            cJSON_AddStringToObject(r,"minimum_free_heap_size",heap);
+            cJSON_AddStringToObject(r,"mac_address",id.mac); cJSON_AddStringToObject(r,"uuid",id.uuid);
+            cJSON_AddStringToObject(r,"chip_model_name","esp32");
+            esp_chip_info_t ci{}; esp_chip_info(&ci); cJSON* chip=cJSON_AddObjectToObject(r,"chip_info");
+            cJSON_AddNumberToObject(chip,"model",ci.model); cJSON_AddNumberToObject(chip,"cores",ci.cores); cJSON_AddNumberToObject(chip,"revision",ci.revision); cJSON_AddNumberToObject(chip,"features",ci.features);
+            const esp_app_desc_t* desc=esp_ota_get_app_description(); cJSON* app=cJSON_AddObjectToObject(r,"application");
+            if(desc){char sha[65]; for(unsigned i=0;i<32;i++)snprintf(sha+i*2,3,"%02x",desc->app_elf_sha256[i]);
+              cJSON_AddStringToObject(app,"name",desc->project_name); cJSON_AddStringToObject(app,"version",desc->version); cJSON_AddStringToObject(app,"idf_version",desc->idf_ver); char compile[48]; snprintf(compile,sizeof(compile),"%sT%sZ",desc->date,desc->time); cJSON_AddStringToObject(app,"compile_time",compile); cJSON_AddStringToObject(app,"elf_sha256",sha);}
+            cJSON* partitions=cJSON_AddArrayToObject(r,"partition_table");
+            esp_partition_iterator_t it=esp_partition_find(ESP_PARTITION_TYPE_ANY,ESP_PARTITION_SUBTYPE_ANY,nullptr);
+            while(it){const esp_partition_t* p=esp_partition_get(it); cJSON* entry=cJSON_CreateObject(); if(entry){cJSON_AddStringToObject(entry,"label",p->label); cJSON_AddNumberToObject(entry,"type",p->type); cJSON_AddNumberToObject(entry,"subtype",p->subtype); cJSON_AddNumberToObject(entry,"address",p->address); cJSON_AddNumberToObject(entry,"size",p->size); cJSON_AddItemToArray(partitions,entry);} it=esp_partition_next(it);}
+            const esp_partition_t* running=esp_ota_get_running_partition(); cJSON* ota=cJSON_AddObjectToObject(r,"ota"); if(running)cJSON_AddStringToObject(ota,"label",running->label);
+            cJSON* board=cJSON_AddObjectToObject(r,"board"); cJSON_AddStringToObject(board,"type","partybox-esp32"); cJSON_AddStringToObject(board,"name","PARTYBOX AI"); cJSON_AddStringToObject(board,"mac",id.mac);
+            cJSON* proto=cJSON_AddObjectToObject(r,"protocol"); cJSON* features=cJSON_AddObjectToObject(proto,"features");
+            for(const char* f: {"mcp","mcp_20260728","udp_probe","aec","glyph_push"})cJSON_AddBoolToObject(features,f,false);
+            char* text=cJSON_PrintUnformatted(r); cJSON_Delete(r); return text;
+          }
+          struct Response { char data[8193]; size_t n; bool overflow; };
+          static esp_err_t httpEvent(esp_http_client_event_t* e){
+            if(e->event_id==HTTP_EVENT_ON_DATA){auto* r=static_cast<Response*>(e->user_data); if(!r || e->data_len<0)return ESP_FAIL;
+              if((size_t)e->data_len>sizeof(r->data)-1-r->n){r->overflow=true;return ESP_FAIL;}
+              memcpy(r->data+r->n,e->data,e->data_len); r->n+=e->data_len;r->data[r->n]=0;}
+            return ESP_OK;
+          }
+          static int request(const Identity &id,const char* body,Response &r,bool activate){
+            esp_http_client_config_t cfg{}; cfg.url=activate?"https://api.tenclass.net/xiaozhi/ota/activate":endpoint;
+            cfg.crt_bundle_attach=esp_crt_bundle_attach; cfg.timeout_ms=15000; cfg.disable_auto_redirect=true; cfg.event_handler=httpEvent; cfg.user_data=&r;
+            esp_http_client_handle_t h=esp_http_client_init(&cfg); if(!h)return -1;
+            esp_http_client_set_method(h,HTTP_METHOD_POST); esp_http_client_set_header(h,"Content-Type","application/json");
+            esp_http_client_set_header(h,"Device-Id",id.mac);esp_http_client_set_header(h,"Client-Id",id.uuid);
+            esp_http_client_set_header(h,"Activation-Version","1");esp_http_client_set_header(h,"User-Agent","partybox-esp32/0.9.0");esp_http_client_set_header(h,"Accept-Language","vi-VN");
+            esp_http_client_set_post_field(h,body,strlen(body));
+            int status=esp_http_client_perform(h)==ESP_OK && !r.overflow?esp_http_client_get_status_code(h):-1;
+            esp_http_client_cleanup(h);return status;
+          }
+          static bool copyField(cJSON* object,const char* key,char* dst,size_t cap){
+            cJSON* v=cJSON_GetObjectItemCaseSensitive(object,key); if(!v)return true;
+            if(!cJSON_IsString(v)||!v->valuestring||strlen(v->valuestring)>=cap)return false;
+            strcpy(dst,v->valuestring);return true;
+          }
+          static bool parse(const char* text,Config &c){
+            cJSON* r=cJSON_Parse(text);if(!r)return false; memset(&c,0,sizeof(c));c.version=1;
+            cJSON* a=cJSON_GetObjectItemCaseSensitive(r,"activation"),*w=cJSON_GetObjectItemCaseSensitive(r,"websocket"),*m=cJSON_GetObjectItemCaseSensitive(r,"mqtt");
+            bool valid=cJSON_IsObject(r)&&copyField(a,"code",c.code,sizeof(c.code))&&copyField(a,"challenge",c.challenge,sizeof(c.challenge))&&copyField(w,"url",c.ws,sizeof(c.ws))&&copyField(w,"token",c.token,sizeof(c.token));
+            cJSON* ver=cJSON_GetObjectItemCaseSensitive(w,"version"); if(cJSON_IsNumber(ver))c.version=ver->valueint;
+            c.mqtt=(m!=nullptr); if(c.mqtt)valid=valid&&cJSON_IsObject(m)&&copyField(m,"endpoint",c.broker,sizeof(c.broker))&&copyField(m,"client_id",c.client,sizeof(c.client))&&copyField(m,"username",c.user,sizeof(c.user))&&copyField(m,"password",c.pass,sizeof(c.pass))&&copyField(m,"publish_topic",c.topic,sizeof(c.topic));
+            cJSON_Delete(r);return valid;
+          }
+
+          } // XZ
+          static std::atomic<bool> regBusy{false};
+          static std::atomic<int> regHttp{0},activateHttp{0},regState{0}; // 0 idle,1 working,2 code,3 config,4 error
+          static portMUX_TYPE regMux=portMUX_INITIALIZER_UNLOCKED;
+          static char activationCode[64]{},transportName[16]{};
+          static bool clockReady(){
+            if(time(nullptr)>1700000000)return true;
+            if(!sntp_enabled()){sntp_setoperatingmode(SNTP_OPMODE_POLL);sntp_setservername(0,(char*)"pool.ntp.org");sntp_init();}
+            for(int i=0;i<50;++i){if(time(nullptr)>1700000000)return true;delay(200);}
+            return false;
+          }
+          static void setPublic(const XZ::Config& c){
+            portENTER_CRITICAL(&regMux);
+            snprintf(activationCode,sizeof(activationCode),"%s",c.code);
+            snprintf(transportName,sizeof(transportName),"%s",c.mqtt?"MQTT":c.ws[0]?"WebSocket":"unknown");
+            portEXIT_CRITICAL(&regMux);
+          }
+          static void regTask(void* arg){
+            bool activate=(uintptr_t)arg!=0;
+            regState=1;regHttp=0;activateHttp=0;
+            XZ::Identity id{};
+            auto* r=(XZ::Response*)calloc(1,sizeof(XZ::Response));
+            auto* c=(XZ::Config*)calloc(1,sizeof(XZ::Config));
+            char* body=nullptr;
+            bool ok=false;
+            if(r&&c&&clockReady()&&XZ::identity(id)){
+              if(activate){activateHttp=XZ::request(id,"{}",*r,true);memset(r,0,sizeof(*r));}
+              body=XZ::queryBody(id);
+              if(body){regHttp=XZ::request(id,body,*r,false);ok=regHttp==200&&XZ::parse(r->data,*c);}
+            }
+            if(ok){setPublic(*c);regState=(c->code[0]||c->challenge[0])?2:(c->mqtt||c->ws[0])?3:4;}
+            else regState=4;
+            if(body)cJSON_free(body);
+            if(c){memset(c,0,sizeof(*c));free(c);}
+            if(r){memset(r,0,sizeof(*r));free(r);}
+            regBusy=false;vTaskDelete(nullptr);
+          }
+          static bool startRegistration(bool activate){
+            bool expected=false;
+            // Keep registration and Bluetooth initialisation separate for this candidate.
+            if(PB::phase.load()!=PB::Off||PB::action.load()!=PB::None||!regBusy.compare_exchange_strong(expected,true))return false;
+            if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<90000){regBusy=false;return false;}
+            if(xTaskCreate(regTask,"pb_xiaozhi",8192,(void*)(uintptr_t)activate,2,nullptr)!=pdPASS){regBusy=false;return false;}
+            return true;
+          }
+          static int micLevel(){
+            int lo=4095,hi=0;
+            for(int i=0;i<128;i++){int x=adc1_get_raw(ADC1_CHANNEL_7);if(x<lo)lo=x;if(x>hi)hi=x;}
+            return hi-lo;
+          }
+          static const char page[]=R"HTML(<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PARTYBOX AI 0.9</title><style>body{font:16px system-ui;background:#14181f;color:#eee;max-width:530px;margin:20px auto;padding:16px}section{background:#232a34;padding:18px;border-radius:16px;margin:12px 0}button{width:100%;padding:14px;margin:5px 0;border:0;border-radius:9px;font:inherit;background:#384355;color:white}button:disabled{opacity:.35}h1{color:#bcfa62}#code{font: bold 30px monospace;color:#bcfa62}small{color:#ccc}a{color:#bcfa62}</style><h1>PARTYBOX AI 0.9</h1><p>Beta ph岷 c峄﹏g v脿 膽膬ng k媒 Xiaozhi. Ch瓢a tr貌 chuy峄噉 AI. T峄� quay l岷 WLED sau 5 ph煤t.</p><section><h2>Xiaozhi Official</h2><div id="code"></div><p id="reg"></p><button id="register">L岷 m茫 k铆ch ho岷</button><a href="https://xiaozhi.me/" target="_blank" rel="noopener">M峄� xiaozhi.me</a><button id="activate">Ki峄僲 tra 膽茫 k铆ch ho岷</button><small>膼膬ng k媒 tr瓢峄沜 khi b岷璽 Bluetooth.</small></section><section><h2>INFINITY</h2><p id="state"></p><button id="find">Qu茅t v脿 k岷縯 n峄慽 loa</button><button id="tone">Ph谩t 芒m th峄� 440 Hz</button><button id="stop">D峄玭g</button><button id="disconnect">Ng岷痶 loa</button></section><section><p id="info"></p><button id="return">Tr峄� v峄� WLED ngay</button><p id="msg"></p></section><script>const $=id=>document.getElementById(id),ids=['register','activate','find','tone','stop','disconnect','return'];let busy=false;async function refresh(){try{let r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);let s=await r.json();$('state').textContent=s.phase;$('code').textContent=s.code||'';$('reg').textContent=['Ch瓢a 膽膬ng k媒','膼ang li锚n h峄� m谩y ch峄�','Nh岷璸 m茫 tr锚n xiaozhi.me','膼茫 nh岷璶 c岷 h矛nh; ch瓢a c贸 h峄檌 tho岷','L峄梚 膽膬ng k媒'][s.reg]+' 路 HTTP '+s.http+' 路 activate '+s.activation+' 路 '+s.transport;$('info').textContent=`RAM ${Math.round(s.heap/1024)} KiB 路 block l峄沶 nh岷 ${Math.round(s.largest/1024)} KiB 路 MIC bi锚n 膽峄� ${s.mic} 路 v峄� WLED sau ${s.sec}s 路 l峄梚 BT ${s.err}`;for(let id of ids)$(id).disabled=busy||!(id==='return'||['register','activate'].includes(id)&&s.phase==='off'&&!s.regBusy||id==='find'&&!s.regBusy&&['off','idle','not_found'].includes(s.phase)||id==='tone'&&s.phase==='connected'||id==='stop'&&['checking','testing'].includes(s.phase)||id==='disconnect'&&['checking','testing','connected'].includes(s.phase));}catch(e){$('state').textContent='M岷 k岷縯 n峄慽';for(let id of ids)$(id).disabled=true;}}for(let id of ids){$(id).disabled=true;$(id).onclick=async()=>{if(busy)return;busy=true;try{let r=await fetch('/cmd?cmd='+id,{method:'POST'});$('msg').textContent=await r.text();}catch(e){$('msg').textContent='M岷 k岷縯 n峄慽';}finally{busy=false;refresh();}}}refresh();setInterval(refresh,1500);</script></html>)HTML";
+          static const char rescuePage[]=R"HTML(<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PARTYBOX RECOVERY</title><style>body{background:#151820;color:white;font:17px system-ui;margin:24px}button,input{font:inherit;margin:10px 0}button{padding:12px}</style><h1>PARTYBOX RECOVERY</h1><p>Kh么ng x谩c nh岷璶 膽瓢峄 膽瓢峄漬g quay v峄� WLED. AI v脿 Bluetooth 膽茫 b峄� kh贸a.</p><button id="back">Th峄� quay l岷 WLED</button><p>Ch峄� khi ph芒n v霉ng WLED kh么ng c貌n nh岷璶 di峄噉 膽瓢峄: ch峄峮 膽煤ng file WLED CLUB DJ PRO X 膽茫 sao l瓢u. File 膽瓢峄 ki峄僲 tra k铆ch th瓢峄沜 v脿 SHA256.</p><input id="file" type="file" accept=".bin"><button id="restore">Kh么i ph峄 WLED</button><pre id="msg"></pre><script>const $=id=>document.getElementById(id);async function send(url,body){$('back').disabled=$('restore').disabled=true;try{let r=await fetch(url,{method:'POST',body});$('msg').textContent=await r.text()}catch(e){$('msg').textContent='M岷 k岷縯 n峄慽'}finally{$('back').disabled=$('restore').disabled=false}}$('back').onclick=()=>send('/cmd?cmd=return');$('restore').onclick=()=>{let f=$('file').files[0];if(f&&confirm('Kh么i ph峄 膽煤ng b岷 WLED 膽茫 sao l瓢u?'))send('/restore',f)}</script></html>)HTML";
+          static esp_err_t rootHandler(httpd_req_t* r){if(!allowed(r))return ESP_OK;return reply(r,"200 OK","text/html; charset=utf-8",rescueMode?rescuePage:page);}
+          static esp_err_t restoreHandler(httpd_req_t* r){
+            if(!allowed(r,true))return ESP_OK;
+            if(!rescueMode || restoreArmed)return reply(r,"403 Forbidden","text/plain","Recovery only");
+            const esp_partition_t* running=esp_ota_get_running_partition();const esp_partition_t* other=esp_ota_get_next_update_partition(nullptr);
+            if(!running||!other||running->size!=0x180000||other->size!=0x180000||!((running->address==0x10000&&other->address==0x190000)||(running->address==0x190000&&other->address==0x10000)))return reply(r,"409 Conflict","text/plain","Unexpected partition layout");
+            if(isWled(other))return reply(r,"409 Conflict","text/plain","WLED recognized; use return. Refusing to overwrite it.");
+            constexpr size_t expectedSize=1291440;
+            const uint8_t expected[32]={0x1e,0x8c,0x73,0xd9,0xac,0xfd,0x91,0x51,0x7b,0xc9,0xe4,0xf9,0x43,0x3d,0x33,0x24,0xeb,0x50,0x43,0xf7,0xc0,0x97,0xb2,0x11,0x7c,0x19,0xe7,0xb5,0x02,0x57,0x0d,0x2d};
+            if(r->content_len!=expectedSize)return reply(r,"400 Bad Request","text/plain","Wrong backup size");
+            esp_ota_handle_t handle=0; if(esp_ota_begin(other,expectedSize,&handle)!=ESP_OK)return reply(r,"500 Internal Server Error","text/plain","OTA begin failed");
+            mbedtls_sha256_context ctx;mbedtls_sha256_init(&ctx);mbedtls_sha256_starts_ret(&ctx,0);
+            uint8_t buf[1024],digest[32];size_t left=expectedSize;bool ok=true;
+            while(left){int got=httpd_req_recv(r,(char*)buf,left<sizeof(buf)?left:sizeof(buf));if(got<=0){ok=false;break;}
+              if(mbedtls_sha256_update_ret(&ctx,buf,got)!=0||esp_ota_write(handle,buf,got)!=ESP_OK){ok=false;break;}left-=got;}
+            if(mbedtls_sha256_finish_ret(&ctx,digest)!=0)ok=false;mbedtls_sha256_free(&ctx);
+            if(!ok||left||memcmp(digest,expected,32)!=0){esp_ota_abort(handle);return reply(r,"400 Bad Request","text/plain","Invalid or interrupted WLED upload; not selected");}
+            if(esp_ota_end(handle)!=ESP_OK||!isWled(other)||esp_ota_set_boot_partition(other)!=ESP_OK)return reply(r,"500 Internal Server Error","text/plain","WLED validation or selection failed");
+            const esp_partition_t* boot=esp_ota_get_boot_partition();if(!boot||boot->address!=other->address)return reply(r,"500 Internal Server Error","text/plain","Boot selection not confirmed");
+            reply(r,"200 OK","text/plain","WLED selected; restarting");delay(200);esp_restart();return ESP_OK;
+          }
+          static esp_err_t statusHandler(httpd_req_t* r){
+            if(!allowed(r))return ESP_OK;
+            cJSON* root=cJSON_CreateObject(); if(!root)return reply(r,"503 Service Unavailable","text/plain","No memory");
+            uint32_t age=millis()-trialStart;
+            cJSON_AddStringToObject(root,"phase",PB::stateText(PB::phase.load()));
+            cJSON_AddNumberToObject(root,"heap",heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+            cJSON_AddNumberToObject(root,"largest",heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+            cJSON_AddNumberToObject(root,"err",PB::err.load());cJSON_AddNumberToObject(root,"sec",age>=trialMs?0:(trialMs-age)/1000);
+            cJSON_AddNumberToObject(root,"mic",micLevel());cJSON_AddNumberToObject(root,"reg",regState.load());
+            cJSON_AddNumberToObject(root,"http",regHttp.load());cJSON_AddNumberToObject(root,"activation",activateHttp.load());
+            cJSON_AddBoolToObject(root,"regBusy",regBusy.load());
+            char code[64],transport[16];portENTER_CRITICAL(&regMux);memcpy(code,activationCode,sizeof(code));memcpy(transport,transportName,sizeof(transport));portEXIT_CRITICAL(&regMux);
+            cJSON_AddStringToObject(root,"code",code);cJSON_AddStringToObject(root,"transport",transport);
+            char* text=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+            if(!text)return reply(r,"503 Service Unavailable","text/plain","No memory");
+            esp_err_t e=reply(r,"200 OK","application/json",text);cJSON_free(text);return e;
+          }
+          static esp_err_t cmdHandler(httpd_req_t* r){
+            if(!allowed(r,true))return ESP_OK;
+            char q[48],c[24];
+            if(httpd_req_get_url_query_str(r,q,sizeof(q))!=ESP_OK || httpd_query_key_value(q,"cmd",c,sizeof(c))!=ESP_OK)return reply(r,"400 Bad Request","text/plain","Missing command");
+            if(rescueMode){
+              if(strcmp(c,"return"))return reply(r,"403 Forbidden","text/plain","Recovery only");
+              if(!armReturn())return reply(r,"409 Conflict","text/plain","Cannot select previous WLED");
+              reply(r,"200 OK","text/plain","Returning to WLED");delay(200);esp_restart();return ESP_OK;
+            }
+            using namespace PB;int p=phase.load(),a=None;
+            if(!strcmp(c,"return")){reply(r,"200 OK","text/plain","Returning to WLED");delay(150);esp_restart();return ESP_OK;}
+            if(!strcmp(c,"register")||!strcmp(c,"activate"))return startRegistration(!strcmp(c,"activate"))?reply(r,"202 Accepted","text/plain","Xiaozhi request started"):reply(r,"409 Conflict","text/plain","Register before Bluetooth; RAM may be low");
+            if(!strcmp(c,"find")&&!regBusy.load()&&(p==Off||p==Idle||p==NotFound))a=Find;
+            else if(!strcmp(c,"tone")&&p==Linked)a=Tone;
+            else if(!strcmp(c,"stop")&&(p==Playing||p==Checking))a=Stop;
+            else if(!strcmp(c,"disconnect")&&(p==Linked||p==Playing||p==Checking))a=Disconnect;
+            int expected=None;if(a==None||!action.compare_exchange_strong(expected,a))return reply(r,"409 Conflict","text/plain","Unavailable");
+            return reply(r,"202 Accepted","text/plain","Accepted");
+          }
+          static bool startWeb(){
+            httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();cfg.stack_size=8192;cfg.lru_purge_enable=true;cfg.max_open_sockets=4;cfg.recv_wait_timeout=3;cfg.send_wait_timeout=3;
+            if(httpd_start(&web,&cfg)!=ESP_OK)return false;
+            httpd_uri_t root{};root.uri="/";root.method=HTTP_GET;root.handler=rootHandler;
+            httpd_uri_t status{};status.uri="/status";status.method=HTTP_GET;status.handler=statusHandler;
+            httpd_uri_t cmd{};cmd.uri="/cmd";cmd.method=HTTP_POST;cmd.handler=cmdHandler;
+            httpd_uri_t restore{};restore.uri="/restore";restore.method=HTTP_POST;restore.handler=restoreHandler;
+            if(httpd_register_uri_handler(web,&root)!=ESP_OK||httpd_register_uri_handler(web,&cmd)!=ESP_OK)return false;
+            return rescueMode?httpd_register_uri_handler(web,&restore)==ESP_OK:httpd_register_uri_handler(web,&status)==ESP_OK;
+          }
+          static void setup(){
+            restoreArmed=armReturn();
+            if(!restoreArmed){
+              puts("Return not armed; no Bluetooth test");rescueMode=true;
+              // Never erase NVS or filesystem. Recovery AP does not need saved WiFi.
+              if(startRescueAP())(void)startWeb();
+              return;
+            }
+            // Never erase NVS on init failure.
+            if(nvs_flash_init()!=ESP_OK || !loadWifi()){esp_restart();return;}
+            adc1_config_width(ADC_WIDTH_BIT_12);adc1_config_channel_atten(ADC1_CHANNEL_7,ADC_ATTEN_DB_11);
+            if(!startWeb()){esp_restart();return;}
+          }
+          static void loop(){if(!restoreArmed){delay(250);return;}
+              using namespace PB;int a=action.exchange(None);int p=phase.load();
+              if(a==Find && (p==Off||p==Idle||p==NotFound)) {
+                if(initialized.load())scan();else {state(Starting);if(xTaskCreate(initTask,"pb_bt_init",4096,nullptr,1,nullptr)!=pdPASS)failure(ESP_ERR_NO_MEM);}
+              } else if(a==Tone && p==Linked){err=0;state(Checking);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY));}
+              else if(a==Stop && (p==Playing||p==Checking)){toneOn=false;remaining=0;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if(a==Disconnect && (p==Linked||p==Playing||p==Checking)){toneOn=false;remaining=0;state(Connecting);ok(esp_a2d_source_disconnect(peer));}
+              p=phase.load();uint32_t age=millis()-started.load();
+              if(p==Playing && (!toneOn.load()||age>8000)){toneOn=false;state(Suspending);ok(esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND));}
+              else if((p==Checking||p==Suspending) && age>6000){toneOn=false;err=-6;state(Linked);}
+              else if(p==Connecting && age>20000){toneOn=false;err=-7;state(Fault);esp_a2d_source_disconnect(peer);}
+              else if(p==Scan && age>25000){err=-8;state(Fault);esp_bt_gap_cancel_discovery();}
+
+            delay(2);
+          }
+
+          extern "C" void app_main(){setup();for(;;)loop();}
+
+          PB_EOF
+      - name: Fetch LittleFS source
+        run: |
+          git clone --depth 1 --branch v2.9.3 https://github.com/littlefs-project/littlefs.git trial/main/littlefs
+          git -C trial/main/littlefs rev-parse HEAD | tee littlefs-revision.txt
+      - name: Build ESP-IDF application
+        run: |
+          set -eo pipefail
+          source /opt/esp/idf/export.sh
+          cd trial
+          idf.py set-target esp32 2>&1 | tee ../configure.log
+          idf.py build 2>&1 | tee ../build.log
+          idf.py size-components 2>&1 | tee ../components.txt
+      - name: Validate candidate and package app only
+        run: |
+          python3 - <<'PYREPORT'
+          from pathlib import Path
+          import hashlib,struct,shutil
+          p=Path("trial/build/partybox_ai_beta09.bin")
+          b=p.read_bytes()
+          assert b[0]==0xe9 and struct.unpack_from("<H",b,12)[0]==0,"Not classic ESP32 app"
+          assert len(b)<=0x180000,"Original OTA slot exceeded"
+          offset=b.find(b"STSW",256,768)
+          assert offset>=256 and offset+111<=768,"Compatibility tag absent from WLED search window"
+          magic,ver,version,release,taghash,major,minor,patch=struct.unpack_from("<II48s48sI3B",b,offset)
+          assert magic==0x57535453 and ver==2 and version.rstrip(b"\0")==b"17.0.0-partybox-beta09"
+          assert release.rstrip(b"\0")==b"ESP32_V4" and (major,minor,patch)==(17,0,0)
+          check=5381
+          for c in release.rstrip(b"\0"):check=(check*33+c)&0xffffffff
+          assert check==taghash
+          assert b"PARTYBOX-RECOVERY" in b and b"Wrong backup size" in b
+          assert b"INFINITY" in b and b"Return not armed" in b and b"api.tenclass.net/xiaozhi/ota/" in b
+          cfg=Path("trial/sdkconfig").read_text().splitlines()
+          for required in ["CONFIG_BT_ENABLED=y","CONFIG_BT_CLASSIC_ENABLED=y","CONFIG_BT_A2DP_ENABLE=y","CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y","CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y"]:
+              assert required in cfg,required
+          for unwanted in ["CONFIG_BT_BLE_ENABLED=y","CONFIG_BT_SPP_ENABLED=y","CONFIG_BT_HFP_ENABLE=y","CONFIG_BT_HID_ENABLED=y"]:
+              assert unwanted not in cfg,unwanted
+          out=Path("candidate");out.mkdir(exist_ok=True)
+          name="PARTYBOX_AI_BETA09_REVIEW_BEFORE_FLASH.bin"
+          (out/name).write_bytes(b)
+          report=f"""FUNCTIONAL BETA CANDIDATE - REVIEW BEFORE FLASH
+          Bytes: {len(b)}
+          OTA limit: {0x180000}
+          Remaining bytes: {0x180000-len(b)}
+          SHA256: {hashlib.sha256(b).hexdigest()}
+          Native WiFi, local web, Bluetooth test tone, GPIO35 microphone level, Xiaozhi HTTPS registration and activation check.
+          Reads WLED LittleFS using callbacks that reject writes/erase, never formats filesystem.
+          Attempts to select WLED as next boot before WiFi/BT; five-minute return timer. Hardware recovery is NOT validated.
+          No conversation audio or LED effects yet. Recovery-only upload endpoint; no general OTA endpoint. No partition/bootloader images shipped.
+          Explicit ESP32_V4 migration tag; version identifies PARTYBOX, not WLED. Metadata is not a runtime safety guarantee.
+          Recovery AP PARTYBOX-RECOVERY, only if return could not be armed. Password: PB09-b43d802466
+          Recovery upload accepts only known CLUB DJ PRO X backup size and SHA256; refuses to overwrite recognized WLED.
+          Backup bytes: 1291440; SHA256: 1e8c73d9acfd91517bc9e4f9433d3324eb5043f7c097b2117c19e7b502570d2d
+          No verified bootloader automatic rollback; startup before app_main is still a risk. Do not bypass validation. Review before flashing.
+          """
+          (out/"REPORT.txt").write_text(report)
+          shutil.copyfile("trial/build/partybox_ai_beta09.map",out/"firmware.map")
+          print(report)
+          PYREPORT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PARTYBOX-AI-BETA09-LOG
+          path: |
+            configure.log
+            build.log
+            components.txt
+            littlefs-revision.txt
+            trial/sdkconfig
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: PARTYBOX-AI-BETA09-CANDIDATE
+          path: candidate/
+          if-no-files-found: error
